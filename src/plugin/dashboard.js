@@ -1,4 +1,11 @@
 const ui = {
+  instructions: [],
+  instructionHandle: '',
+  editText: '',
+  editId: '',
+  draft: '',
+  selectionLabel: '',
+  instructionError: '',
   port: Number(localStorage.getItem('lite_port') || 9394),
   status: 'Waiting',
   enabled: true,
@@ -34,6 +41,7 @@ const ui = {
 const blocked = new Set(),
   refs = new Map()
 const verbs = {
+  bb_instructions: 'Checking instructions',
   bb_open: 'Opening project',
   bb_refresh: 'Checking files',
   bb_inspect: 'Inspecting project',
@@ -42,6 +50,7 @@ const verbs = {
   bb_status: 'Checking status',
 }
 const outcomes = {
+  bb_instructions: 'Accessed instructions',
   bb_open: 'Project opened',
   bb_refresh: 'Project refreshed',
   bb_inspect: 'Inspected project',
@@ -50,6 +59,8 @@ const outcomes = {
   bb_status: 'Checked status',
 }
 function updateSessions(list) {
+  for (const owner of instructionOwners.keys())
+    if (!list.some((c) => c.id === owner)) instructionOwners.delete(owner)
   ui.sessions = list
   if (!list.some((c) => c.id === ui.active)) ui.active = list[0]?.id || ''
 }
@@ -61,6 +72,7 @@ function sessionAccess(c) {
   if (blocked.has(c.id)) blocked.delete(c.id)
   else {
     blocked.add(c.id)
+    instructionOwners.delete(c.id)
     for (const job of jobs.values())
       if (job.client?.id === c.id) job.cancelled = true
   }
@@ -136,6 +148,11 @@ function updatePanel(d) {
   const handle = d?.handle || ''
   if (ui.handle !== handle) {
     ui.handle = handle
+    ui.draft = ''
+    ui.instructionHandle = ''
+    ui.editId = ''
+    ui.instructionError = ''
+    ui.instructions = []
     ui.history = []
     ui.historyOpen = false
     ui.compare = []
@@ -143,6 +160,7 @@ function updatePanel(d) {
     ui.notice = ''
   }
   ui.project = Project?.name || 'No active project'
+  if (d) updateInstructions(d)
   ui.stats = Project
     ? [
         quantity(Cube.all.length, 'cube'),

@@ -56,6 +56,17 @@ export const tools = {
       pixels: flag,
     },
   ],
+  bb_instructions: [
+    'Only on user request. List pending selection edits, claim IDs before editing, then complete verified IDs or fail with reason using the returned claim token. Never repeat interrupted work.',
+    {
+      project,
+      revision,
+      action: z.enum(['list', 'claim', 'complete', 'fail']).optional(),
+      ids: z.array(z.uuid()).min(1).max(100).optional(),
+      claim: z.uuid().optional(),
+      reason: z.string().trim().min(1).max(500).optional(),
+    },
+  ],
   bb_render: [
     'Render PNGs in Blockbench. Width and height are per view.',
     {

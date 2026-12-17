@@ -144,6 +144,22 @@ function makePanel() {
         return { ui }
       },
       computed: {
+        instructionGroups() {
+          return Object.entries({
+            pending: 'Pending',
+            working: 'In progress',
+            interrupted: 'Interrupted',
+            failed: 'Failed',
+            completed: 'Completed',
+            archived: 'Archived',
+          })
+            .map(([status, label]) => ({
+              status,
+              label,
+              items: ui.instructions.filter((r) => r.status === status),
+            }))
+            .filter((g) => g.items.length)
+        },
         sessionSummary() {
           const total = ui.sessions.length
           const denied = ui.sessions.filter((c) =>
@@ -159,6 +175,8 @@ function makePanel() {
         },
       },
       methods: {
+        instructionAction,
+        targetLabel,
         action,
         attach,
         sessionAccess,

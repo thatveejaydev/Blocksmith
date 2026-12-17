@@ -101,6 +101,7 @@ test('real stdio discovery, offline status, invalid calls and unauthenticated pe
   assert.deepEqual(tools.map((t) => t.name).sort(), [
     'bb_export',
     'bb_inspect',
+    'bb_instructions',
     'bb_open',
     'bb_refresh',
     'bb_render',
@@ -834,4 +835,71 @@ test('plugin bounds, ambiguous target, render framing, texture pixels, reference
   })
   assert.equal(page2.issues.length, 2)
   assert.ok(page2.cursor)
+})
+
+test('manual instruction queue isolates projects, claims batches and never auto-retries', async () => {
+  const store = new Map()
+  const d = { source: 'dragon.bbmodel', handle: 'dragon' }
+  const wing = { uuid: crypto.randomUUID(), name: 'Wing' }
+  const env = {
+    id: () => crypto.randomUUID(),
+    hash: String,
+    keyOf: String,
+    localStorage: {
+      getItem: (k) => store.get(k),
+      setItem: (k, v) => store.set(k, v),
+    },
+    current: () => d,
+    Group: { multi_selected: [] },
+    Outliner: { selected: [wing] },
+    allNodes: () => [wing],
+    ui: { handle: d.handle },
+    context: null,
+    fail: (code) => {
+      throw Error(code)
+    },
+  }
+  const api = vm.runInNewContext(
+    fs.readFileSync('src/plugin/instructions.js', 'utf8') +
+      '\n;({instructionAction,instructionRequest,instructionOwners,readInstructions})',
+    env,
+  )
+  const call = (action, ids, claim, reason) =>
+    api.instructionRequest(d, { action, ids, claim, reason })
+  for (const draft of ['Grow 30%', 'Add spikes', 'Add scales']) {
+    env.ui.draft = draft
+    await api.instructionAction('add')
+    assert.equal(env.ui.instructionError, '')
+  }
+  env.Outliner.selected = []
+  env.context = { client: { id: 'A' } }
+  const pending = call().instructions
+  assert.equal(pending.length, 3)
+  assert.equal(pending[0].targets[0].uuid, wing.uuid)
+  assert.equal(api.readInstructions({ source: 'other' }).length, 0)
+  const [a, b, c] = pending.map((r) => r.id)
+  const { claim } = call('claim', [a, b])
+  assert.throws(() => call('claim', [a, c]), /unavailable/)
+  env.context.client.id = 'B'
+  assert.throws(() => call('complete', [a], claim), /invalid_claim/)
+  env.context.client.id = 'A'
+  call('complete', [a], claim)
+  call('fail', [b], claim, 'Needs reference')
+  assert.equal(call().instructions.length, 1)
+  assert.throws(() => call('complete', [a], claim), /invalid_claim/)
+  env.allNodes = () => []
+  assert.throws(() => call('claim', [c]), /missing_target/)
+  env.allNodes = () => [wing]
+  const last = call('claim', [c])
+  api.instructionOwners.clear()
+  assert.equal(call().instructions.length, 0)
+  const rows = api.readInstructions(d)
+  assert.equal(rows[0].status, 'completed')
+  assert.equal(rows[1].reason, 'Needs reference')
+  assert.equal(rows[2].status, 'interrupted')
+  env.context = null
+  await api.instructionAction('reopen', rows[2])
+  assert.notEqual(call().instructions[0].id, c)
+  env.context = { client: { id: 'A' } }
+  assert.throws(() => call('complete', [c], last.claim), /unknown_instruction/)
 })

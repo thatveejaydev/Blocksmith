@@ -51,6 +51,11 @@
 .lite-dashboard input[hidden] {
   display: none;
 }
+.lite-dashboard textarea {
+  resize: vertical;
+  min-height: 48px;
+}
+.lite-dashboard textarea,
 .lite-dashboard input:not([hidden]) {
   display: block;
   width: 100%;

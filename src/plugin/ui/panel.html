@@ -74,6 +74,42 @@
       Open through Lite to enable sync and history.
     </div>
   </section>
+  <section v-if="ui.managed">
+    <h4>Select &amp; Instruct</h4>
+    <div class="lite-meta">{{ui.selectionLabel}}</div>
+    <textarea v-model="ui.draft" maxlength="4096" rows="2" placeholder="Describe the change to this selection" @keydown.stop></textarea>
+    <div class="lite-controls">
+      <button :disabled="!ui.draft.trim()" @click="instructionAction('add')">Add instruction</button>
+      <button v-if="instructionGroups.some(g=>g.status==='pending')" @click="instructionAction('copy')">Copy AI prompt</button>
+    </div>
+    <p v-if="ui.instructionError" class="lite-warning">{{ui.instructionError}}</p>
+    <details v-for="g in instructionGroups" :key="g.status" :open="!['completed','archived'].includes(g.status)">
+      <summary>{{g.label}} ({{g.items.length}})</summary>
+      <div class="lite-card" v-for="r in g.items" :key="r.id">
+        <strong :title="r.targets.map(t=>t.name).join(', ')">{{targetLabel(r.targets)}}</strong>
+        <template v-if="ui.editId===r.id && r.status!=='working'">
+          <textarea v-model="ui.editText" maxlength="4096" rows="3" @keydown.stop></textarea>
+          <button @click="instructionAction('edit',r)">Save as pending</button>
+          <button @click="ui.editId=''">Cancel</button>
+        </template>
+        <template v-else>
+          <div>{{r.text}}</div>
+          <div class="lite-warning" v-if="r.reason">{{r.reason}}</div>
+          <div v-if="r.status==='interrupted'" class="lite-warning">Check the model before retrying.</div>
+          <button v-if="r.status==='working'" @click="instructionAction('interrupt',r)">Release for review</button>
+          <div v-else class="lite-controls">
+            <button v-if="r.status==='interrupted'" @click="instructionAction('done',r)">Mark complete</button>
+            <button v-if="r.status!=='pending'" @click="instructionAction('reopen',r)">Reopen</button>
+            <button @click="ui.editText=r.text;ui.editId=r.id">Edit</button>
+            <button v-if="r.status==='pending'" @click="instructionAction('retarget',r)">Use current selection</button>
+            <button @click="instructionAction('duplicate',r)">Duplicate</button>
+            <button v-if="r.status!=='archived'" @click="instructionAction('archive',r)">Archive</button>
+            <button @click="instructionAction('delete',r)">Delete</button>
+          </div>
+        </template>
+      </div>
+    </details>
+  </section>
   <section>
     <div class="lite-row">
       <h4>References</h4>

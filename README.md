@@ -48,13 +48,22 @@ When upgrading, save work and restart Blockbench and all clients sharing the Lit
 - **History** records counts, client labels and isometric preview images where available. Compare two previews, export to an allowed folder, or open a recovered copy without overwriting the live project. Preview framing is automatic per version. Earlier history entries can lack thumbnails. Snapshot saves the live project including unsaved edits to the local recovery store. Manual snapshots remain until archived or removed. History metadata stays on disk. The activity list keeps the last 30 events in memory.
 - **Appearance** follows the Blockbench theme. Use the settings section for allowed folders and connection details.
 
-## Six tools
+## Select & Instruct
+
+Reload the built plugin and restart MCP clients to pick up the new tool. Open a managed project, select groups or elements in Blockbench, type a change and click **Add instruction**. Each entry captures the selection at that moment. Queue more changes, then click **Copy AI prompt** and paste it into your AI chat. Adding an instruction alone starts no AI work.
+
+The queue lives in Blockbench local storage, keyed by the project source path. It stays out of model exports. Moving the file starts a separate queue. Completed and failed entries stay out of pending requests until you reopen or edit them. If an element disappears, select its replacement and choose **Use current selection**.
+
+When a claiming session disconnects, check **Interrupted** before marking work complete or reopening it. If the agent stopped but its session remains connected, **Release for review** invalidates its claim. This does not stop an agent from writing files. Check the model before retrying relative edits.
+
+## MCP tools
 
 | Tool | Use |
 | --- | --- |
 | bb_status | Connection, workspace, allowed folders, managed tabs, handles, revisions, watch and dirty status. Inactive tabs show their last audited state. |
 | bb_open | Supply path or project. A known path checks disk again. Optional watch defaults off on first open. |
 | bb_refresh | Supply project and optionally revision or watch. Returns unchanged, applied or conflict. |
+| bb_instructions | On manual request, list pending entries on the active managed project. Use action `claim` with `ids` and the listed revision before editing. After verifying the result, send `complete` or `fail` with the returned `claim` token and the corresponding IDs. Include a reason for failures. |
 | bb_inspect | Read summary, hierarchy, selection, transforms, uv, textures, animations or reference. Use pixels to request the attached PNG. Page with limit and cursor. |
 | bb_render | Render the live tab. Supply views, camera, width, height, background, target UUID or unique name, animation and times as needed. Use layout separate for multiple inline PNGs. A destination accepts one image or sheet. |
 | bb_export | Compile the active managed project as a portable .bbmodel. Supply project and destination. dryRun checks the destination. overwrite is explicit and cannot target a managed source. |

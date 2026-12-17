@@ -463,6 +463,7 @@ async function dispatch(name, a) {
   guard(d, a)
   const revision = d.revision
   let result
+  if (name === 'bb_instructions') result = instructionRequest(d, a)
   if (name === 'bb_inspect') result = inspect(d, a)
   if (name === 'bb_render') result = render(a)
   if (name === 'bb_export') {

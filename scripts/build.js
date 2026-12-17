@@ -1,5 +1,13 @@
 import fs from 'node:fs'
-const code = ['file-client', 'editor', 'render', 'dashboard', 'ui/panel', 'bridge']
+const code = [
+  'file-client',
+  'editor',
+  'render',
+  'instructions',
+  'dashboard',
+  'ui/panel',
+  'bridge',
+]
   .map((f) => fs.readFileSync('src/plugin/' + f + '.js', 'utf8'))
   .join('\n')
   .replace('__PANEL_HTML__', () =>

@@ -530,6 +530,7 @@ async function dispatch(name, a) {
   guard(d, a)
   const revision = d.revision
   let result
+  if (name === 'bb_instructions') result = instructionRequest(d, a)
   if (name === 'bb_inspect') result = inspect(d, a)
   if (name === 'bb_render') result = render(a)
   if (name === 'bb_export') {
@@ -1046,7 +1047,172 @@ function render(a) {
   }
 }
 
+// Session secrets live only until disconnect. Old claims require artist review.
+const instructionOwners = new Map()
+const instructionKey = (d) => 'lite_instructions_' + hash(keyOf(d.source))
+function readInstructions(d) {
+  const rows = JSON.parse(localStorage.getItem(instructionKey(d)) || '[]')
+  for (const row of rows) {
+    if (
+      row.status === 'working' &&
+      instructionOwners.get(row.owner) !== row.session
+    )
+      row.status = 'interrupted'
+  }
+  return rows
+}
+function saveInstructions(d, rows) {
+  localStorage.setItem(instructionKey(d), JSON.stringify(rows))
+  if (ui.handle === d.handle) ui.instructions = rows
+}
+function selectedTargets() {
+  return [...new Set([...Group.multi_selected, ...Outliner.selected])].map(
+    ({ uuid, name }) => ({ uuid, name }),
+  )
+}
+function targetLabel(targets) {
+  if (!targets.length) return 'Select a group or element'
+  return (
+    targets[0].name + (targets.length > 1 ? ' +' + (targets.length - 1) : '')
+  )
+}
+function updateInstructions(d) {
+  try {
+    ui.selectionLabel = targetLabel(selectedTargets())
+    // Reload on tab changes and when a claiming session has left.
+    if (
+      ui.instructionHandle !== d.handle ||
+      ui.instructions.some(
+        (r) =>
+          r.status === 'working' &&
+          instructionOwners.get(r.owner) !== r.session,
+      )
+    ) {
+      ui.instructions = readInstructions(d)
+      ui.instructionHandle = d.handle
+    }
+  } catch (e) {
+    ui.instructionError = e.message
+  }
+}
+function instructionRequest(d, a) {
+  const action = a.action || 'list'
+  const rows = readInstructions(d)
+  if (action === 'list' || action === 'claim') {
+    const nodes = new Set(allNodes().map((n) => n.uuid))
+    const pending = rows
+      .filter((r) => r.status === 'pending')
+      .map(({ id, text, targets }) => ({
+        id,
+        text,
+        targets,
+        missing: targets.filter((t) => !nodes.has(t.uuid)).map((t) => t.uuid),
+      }))
+    if (action === 'list') return { instructions: pending }
+    if (pending.some((r) => a.ids?.includes(r.id) && r.missing.length))
+      fail('missing_target', 'Ask the artist to reselect missing targets.')
+  }
+  const owner = context?.client?.id
+  if (!owner) fail('session_disconnected')
+  if (!a.ids?.length || new Set(a.ids).size !== a.ids.length)
+    fail('invalid_arguments', 'Supply distinct instruction IDs')
+  const items = rows.filter((r) => a.ids.includes(r.id))
+  if (items.length !== a.ids.length) fail('unknown_instruction')
+  if (action === 'claim') {
+    if (items.some((r) => r.status !== 'pending'))
+      fail('instruction_unavailable')
+    if (!instructionOwners.has(owner)) instructionOwners.set(owner, id())
+    const claim = id()
+    for (const r of items)
+      Object.assign(r, {
+        status: 'working',
+        owner,
+        session: instructionOwners.get(owner),
+        claim,
+      })
+    saveInstructions(d, rows)
+    return { claim, ids: a.ids }
+  }
+  if (
+    !['complete', 'fail'].includes(action) ||
+    !a.claim ||
+    (action === 'fail' && !a.reason)
+  )
+    fail('invalid_arguments', 'Supply claim token and a reason for failures')
+  if (
+    items.some(
+      (r) => r.status !== 'working' || r.owner !== owner || r.claim !== a.claim,
+    )
+  )
+    fail('invalid_claim')
+  for (const r of items) {
+    r.status = action === 'complete' ? 'completed' : 'failed'
+    if (action === 'fail') r.reason = a.reason
+    delete r.owner
+    delete r.session
+    delete r.claim
+  }
+  saveInstructions(d, rows)
+  return { ids: a.ids, status: items[0].status }
+}
+async function instructionAction(action, item) {
+  ui.instructionError = ''
+  try {
+    const d = current()
+    if (!d || ui.handle !== d.handle || context)
+      fail('busy', 'Wait for the active project to finish updating.')
+    const rows = readInstructions(d)
+    if (action === 'copy') {
+      await navigator.clipboard.writeText(
+        'Use bb_instructions for project ' +
+          d.handle +
+          ' to list pending instructions. Claim the listed IDs with their project revision before editing. Apply only claimed edits, preserve unrelated work, refresh and verify in Blockbench, then complete successful IDs and fail others with reasons using the claim token.',
+      )
+      ui.notice = 'AI prompt copied'
+      return
+    }
+    const i = item ? rows.findIndex((r) => r.id === item.id) : -1
+    const row = rows[i]
+    if (item && (!row || row.status !== item.status)) fail('stale_instruction')
+    if (action === 'delete') {
+      if (!confirm('Delete this instruction permanently?')) return
+      rows.splice(i, 1)
+    } else {
+      const targets = ['add', 'retarget'].includes(action)
+        ? selectedTargets()
+        : row.targets
+      if (!targets.length)
+        fail('missing_target', 'Select a group or element first.')
+      const text = (
+        action === 'add' ? ui.draft : action === 'edit' ? ui.editText : row.text
+      ).trim()
+      if (!text || text.length > 4096)
+        fail('invalid_instruction', 'Enter 1 to 4096 characters.')
+      const status =
+        { archive: 'archived', done: 'completed', interrupt: 'interrupted' }[
+          action
+        ] || 'pending'
+      // Fresh IDs invalidate stale lists and claims after an artist revision.
+      const next = { id: id(), text, targets, status }
+      if (action === 'add' || action === 'duplicate') rows.push(next)
+      else rows[i] = next
+    }
+    saveInstructions(d, rows)
+    if (action === 'add') ui.draft = ''
+    ui.editId = ''
+  } catch (e) {
+    ui.instructionError = e.message
+  }
+}
+
 const ui = {
+  instructions: [],
+  instructionHandle: '',
+  editText: '',
+  editId: '',
+  draft: '',
+  selectionLabel: '',
+  instructionError: '',
   port: Number(localStorage.getItem('lite_port') || 9394),
   status: 'Waiting',
   enabled: true,
@@ -1082,6 +1248,7 @@ const ui = {
 const blocked = new Set(),
   refs = new Map()
 const verbs = {
+  bb_instructions: 'Checking instructions',
   bb_open: 'Opening project',
   bb_refresh: 'Checking files',
   bb_inspect: 'Inspecting project',
@@ -1090,6 +1257,7 @@ const verbs = {
   bb_status: 'Checking status',
 }
 const outcomes = {
+  bb_instructions: 'Accessed instructions',
   bb_open: 'Project opened',
   bb_refresh: 'Project refreshed',
   bb_inspect: 'Inspected project',
@@ -1098,6 +1266,8 @@ const outcomes = {
   bb_status: 'Checked status',
 }
 function updateSessions(list) {
+  for (const owner of instructionOwners.keys())
+    if (!list.some((c) => c.id === owner)) instructionOwners.delete(owner)
   ui.sessions = list
   if (!list.some((c) => c.id === ui.active)) ui.active = list[0]?.id || ''
 }
@@ -1109,6 +1279,7 @@ function sessionAccess(c) {
   if (blocked.has(c.id)) blocked.delete(c.id)
   else {
     blocked.add(c.id)
+    instructionOwners.delete(c.id)
     for (const job of jobs.values())
       if (job.client?.id === c.id) job.cancelled = true
   }
@@ -1184,6 +1355,11 @@ function updatePanel(d) {
   const handle = d?.handle || ''
   if (ui.handle !== handle) {
     ui.handle = handle
+    ui.draft = ''
+    ui.instructionHandle = ''
+    ui.editId = ''
+    ui.instructionError = ''
+    ui.instructions = []
     ui.history = []
     ui.historyOpen = false
     ui.compare = []
@@ -1191,6 +1367,7 @@ function updatePanel(d) {
     ui.notice = ''
   }
   ui.project = Project?.name || 'No active project'
+  if (d) updateInstructions(d)
   ui.stats = Project
     ? [
         quantity(Cube.all.length, 'cube'),
@@ -1477,7 +1654,7 @@ async function action(which, index) {
 }
 
 function makePanel() {
-  styles = Blockbench.addCSS(".lite-dashboard {\n  padding: 10px 12px;\n  overflow: auto;\n  overflow-wrap: anywhere;\n  color: var(--color-text);\n  font-size: 13px;\n  line-height: 1.45;\n  height: 100%;\n  min-height: 0;\n}\n.lite-dashboard section {\n  padding: 10px 0;\n  border-top: 1px solid var(--color-border);\n}\n.lite-dashboard h4 {\n  font-size: 11px;\n  letter-spacing: 0.09em;\n  text-transform: uppercase;\n  color: var(--color-subtle_text);\n  margin: 0 0 5px;\n}\n.lite-dashboard details {\n  margin: 7px 0;\n}\n.lite-dashboard summary {\n  cursor: pointer;\n  color: var(--color-accent);\n  padding: 3px 0;\n}\n.lite-dashboard button,\n.lite-zoom button {\n  padding: 3px 8px;\n  min-width: 0;\n  height: auto;\n  min-height: 26px;\n  font-size: 12px;\n  border-radius: 4px;\n  background: var(--color-button);\n  color: var(--color-text);\n  cursor: pointer;\n}\n.lite-dashboard button:hover,\n.lite-dashboard button.on,\n.lite-zoom button:hover {\n  background: var(--color-accent);\n  color: var(--color-accent_text);\n}\n.lite-dashboard button:disabled {\n  opacity: 0.45;\n}\n.lite-dashboard input[hidden] {\n  display: none;\n}\n.lite-dashboard input:not([hidden]) {\n  display: block;\n  width: 100%;\n  background: var(--color-back);\n  color: var(--color-text);\n  margin: 4px 0;\n  padding: 4px;\n}\n.lite-row,\n.lite-controls {\n  display: flex;\n  align-items: center;\n  gap: 5px;\n  flex-wrap: wrap;\n}\n.lite-row {\n  justify-content: space-between;\n}\n.lite-controls {\n  margin: 5px 0;\n}\n.lite-controls button {\n  flex: auto;\n}\n.lite-grid {\n  display: grid;\n  grid-template-columns: auto 1fr;\n  gap: 3px 14px;\n  margin: 6px 0 12px;\n}\n.lite-grid span,\n.lite-meta,\n.lite-feed small {\n  color: var(--color-subtle_text);\n  font-size: 12px;\n}\n.lite-dot {\n  display: inline-block;\n  width: 8px;\n  height: 8px;\n  background: var(--color-subtle_text);\n  border-radius: 50%;\n  margin-right: 7px;\n}\n.lite-dot.live {\n  background: #52c996;\n}\n.lite-tag,\n.lite-dashboard code {\n  font-size: 11px;\n  background: var(--color-back);\n  padding: 2px 6px;\n  border-radius: 5px;\n}\n.lite-tag.working {\n  color: var(--color-accent);\n}\n.lite-warning {\n  color: var(--color-warning);\n  font-weight: 600;\n}\n.lite-card {\n  padding: 7px;\n  margin: 6px 0;\n  background: var(--color-back);\n  border-radius: 5px;\n}\n.lite-dashboard img {\n  width: 100%;\n  height: 123px;\n  object-fit: contain;\n  background: var(--color-back);\n  border-radius: 4px;\n  cursor: zoom-in;\n}\n.lite-pictures {\n  display: grid;\n  grid-template-columns: repeat(auto-fit, minmax(min(135px, 100%), 1fr));\n  gap: 7px;\n}\n.lite-dashboard button.lite-drop {\n  width: 100%;\n  padding: 9px;\n  background: transparent;\n  border: 1px dashed var(--color-subtle_text);\n}\n.lite-feed {\n  max-height: 125px;\n  overflow: auto;\n}\n.lite-feed .lite-row {\n  padding: 3px 0;\n}\ndialog.lite-zoom {\n  position: fixed;\n  inset: 0;\n  margin: auto;\n  width: 88vw;\n  max-width: 96vw;\n  height: auto;\n  max-height: 94vh;\n  padding: 15px;\n  background: var(--color-ui);\n  color: var(--color-text);\n  border: 1px solid var(--color-border);\n  overflow: auto;\n}\n.lite-zoom::backdrop {\n  background: #0009;\n}\n.lite-zoom > div {\n  display: flex;\n  gap: 12px;\n}\n.lite-zoom figure {\n  flex: 1;\n  min-width: 0;\n  text-align: center;\n  overflow: auto;\n  margin: 8px 0;\n}\n.lite-zoom img {\n  display: block;\n  width: 100%;\n  max-height: 75vh;\n  object-fit: contain;\n  cursor: zoom-in;\n  image-rendering: pixelated;\n}\n.lite-zoom img.large {\n  width: 200%;\n  max-height: none;\n  cursor: zoom-out;\n}")
+  styles = Blockbench.addCSS(".lite-dashboard {\n  padding: 10px 12px;\n  overflow: auto;\n  overflow-wrap: anywhere;\n  color: var(--color-text);\n  font-size: 13px;\n  line-height: 1.45;\n  height: 100%;\n  min-height: 0;\n}\n.lite-dashboard section {\n  padding: 10px 0;\n  border-top: 1px solid var(--color-border);\n}\n.lite-dashboard h4 {\n  font-size: 11px;\n  letter-spacing: 0.09em;\n  text-transform: uppercase;\n  color: var(--color-subtle_text);\n  margin: 0 0 5px;\n}\n.lite-dashboard details {\n  margin: 7px 0;\n}\n.lite-dashboard summary {\n  cursor: pointer;\n  color: var(--color-accent);\n  padding: 3px 0;\n}\n.lite-dashboard button,\n.lite-zoom button {\n  padding: 3px 8px;\n  min-width: 0;\n  height: auto;\n  min-height: 26px;\n  font-size: 12px;\n  border-radius: 4px;\n  background: var(--color-button);\n  color: var(--color-text);\n  cursor: pointer;\n}\n.lite-dashboard button:hover,\n.lite-dashboard button.on,\n.lite-zoom button:hover {\n  background: var(--color-accent);\n  color: var(--color-accent_text);\n}\n.lite-dashboard button:disabled {\n  opacity: 0.45;\n}\n.lite-dashboard input[hidden] {\n  display: none;\n}\n.lite-dashboard textarea {\n  resize: vertical;\n  min-height: 48px;\n}\n.lite-dashboard textarea,\n.lite-dashboard input:not([hidden]) {\n  display: block;\n  width: 100%;\n  background: var(--color-back);\n  color: var(--color-text);\n  margin: 4px 0;\n  padding: 4px;\n}\n.lite-row,\n.lite-controls {\n  display: flex;\n  align-items: center;\n  gap: 5px;\n  flex-wrap: wrap;\n}\n.lite-row {\n  justify-content: space-between;\n}\n.lite-controls {\n  margin: 5px 0;\n}\n.lite-controls button {\n  flex: auto;\n}\n.lite-grid {\n  display: grid;\n  grid-template-columns: auto 1fr;\n  gap: 3px 14px;\n  margin: 6px 0 12px;\n}\n.lite-grid span,\n.lite-meta,\n.lite-feed small {\n  color: var(--color-subtle_text);\n  font-size: 12px;\n}\n.lite-dot {\n  display: inline-block;\n  width: 8px;\n  height: 8px;\n  background: var(--color-subtle_text);\n  border-radius: 50%;\n  margin-right: 7px;\n}\n.lite-dot.live {\n  background: #52c996;\n}\n.lite-tag,\n.lite-dashboard code {\n  font-size: 11px;\n  background: var(--color-back);\n  padding: 2px 6px;\n  border-radius: 5px;\n}\n.lite-tag.working {\n  color: var(--color-accent);\n}\n.lite-warning {\n  color: var(--color-warning);\n  font-weight: 600;\n}\n.lite-card {\n  padding: 7px;\n  margin: 6px 0;\n  background: var(--color-back);\n  border-radius: 5px;\n}\n.lite-dashboard img {\n  width: 100%;\n  height: 123px;\n  object-fit: contain;\n  background: var(--color-back);\n  border-radius: 4px;\n  cursor: zoom-in;\n}\n.lite-pictures {\n  display: grid;\n  grid-template-columns: repeat(auto-fit, minmax(min(135px, 100%), 1fr));\n  gap: 7px;\n}\n.lite-dashboard button.lite-drop {\n  width: 100%;\n  padding: 9px;\n  background: transparent;\n  border: 1px dashed var(--color-subtle_text);\n}\n.lite-feed {\n  max-height: 125px;\n  overflow: auto;\n}\n.lite-feed .lite-row {\n  padding: 3px 0;\n}\ndialog.lite-zoom {\n  position: fixed;\n  inset: 0;\n  margin: auto;\n  width: 88vw;\n  max-width: 96vw;\n  height: auto;\n  max-height: 94vh;\n  padding: 15px;\n  background: var(--color-ui);\n  color: var(--color-text);\n  border: 1px solid var(--color-border);\n  overflow: auto;\n}\n.lite-zoom::backdrop {\n  background: #0009;\n}\n.lite-zoom > div {\n  display: flex;\n  gap: 12px;\n}\n.lite-zoom figure {\n  flex: 1;\n  min-width: 0;\n  text-align: center;\n  overflow: auto;\n  margin: 8px 0;\n}\n.lite-zoom img {\n  display: block;\n  width: 100%;\n  max-height: 75vh;\n  object-fit: contain;\n  cursor: zoom-in;\n  image-rendering: pixelated;\n}\n.lite-zoom img.large {\n  width: 200%;\n  max-height: none;\n  cursor: zoom-out;\n}")
   return new Panel('blocksmith_lite', {
     name: 'Blocksmith Lite',
     icon: 'sync',
@@ -1490,6 +1667,22 @@ function makePanel() {
         return { ui }
       },
       computed: {
+        instructionGroups() {
+          return Object.entries({
+            pending: 'Pending',
+            working: 'In progress',
+            interrupted: 'Interrupted',
+            failed: 'Failed',
+            completed: 'Completed',
+            archived: 'Archived',
+          })
+            .map(([status, label]) => ({
+              status,
+              label,
+              items: ui.instructions.filter((r) => r.status === status),
+            }))
+            .filter((g) => g.items.length)
+        },
         sessionSummary() {
           const total = ui.sessions.length
           const denied = ui.sessions.filter((c) =>
@@ -1505,6 +1698,8 @@ function makePanel() {
         },
       },
       methods: {
+        instructionAction,
+        targetLabel,
         action,
         attach,
         sessionAccess,
@@ -1518,7 +1713,7 @@ function makePanel() {
           this.$refs.picker.click()
         },
       },
-      template: "<div class=\"lite-dashboard\" @dragover.prevent @drop.prevent=\"attach\">\n  <div class=\"lite-row\">\n    <strong\n      ><i class=\"lite-dot\" :class=\"{live:ui.online}\"></i>{{ui.status}}</strong\n    >\n    <span class=\"lite-tag\" :class=\"{working:ui.busy}\"\n      >{{ui.busy || (ui.online?'Idle':'Offline')}}</span\n    >\n  </div>\n  <details>\n    <summary>{{sessionSummary}} · {{relative(ui.last)}}</summary>\n    <div v-for=\"c in ui.sessions\" :key=\"c.id\" class=\"lite-card\">\n      <b>{{c.name}}</b> {{c.version}} · {{c.id.slice(0,6)}}\n      <div>{{modelText(c)}}</div>\n      <input\n        v-if=\"!c.model\"\n        type=\"text\"\n        maxlength=\"60\"\n        placeholder=\"Optional model label\"\n        :value=\"ui.aliases[c.id] || c.alias\"\n        @change=\"$set(ui.aliases,c.id,$event.target.value.trim())\"\n      />\n      <button @click=\"sessionAccess(c)\">\n        {{ui.blocked.includes(c.id)?'Allow session':'Block session'}}\n      </button>\n    </div>\n  </details>\n  <div v-if=\"active\" class=\"lite-grid\">\n    <span>Client</span\n    ><b\n      >{{active.name}} {{active.version}}\n      {{ui.blocked.includes(active.id)?'(blocked)':''}}</b\n    >\n    <span>Model</span><b>{{modelText(active)}}</b>\n  </div>\n  <p class=\"lite-warning\" v-if=\"ui.error\">{{ui.error}}</p>\n  <p v-if=\"ui.notice\">{{ui.notice}}</p>\n  <section>\n    <h4>Active project</h4>\n    <strong>{{ui.project}}</strong>\n    <div class=\"lite-meta\">{{ui.stats.join(' · ')}}</div>\n    <template v-if=\"ui.managed\">\n      <div class=\"lite-row lite-meta\">\n        <span :title=\"ui.updated\">{{relative(ui.updated)}}</span\n        ><code>{{ui.revision}}</code>\n      </div>\n      <div v-if=\"ui.dirty\" class=\"lite-warning\">Local edits</div>\n      <div class=\"lite-controls\">\n        <button\n          :class=\"{on:ui.watch}\"\n          :aria-pressed=\"ui.watch\"\n          @click=\"action('watch')\"\n        >\n          Auto refresh {{ui.watch?'on':'off'}}\n        </button>\n        <button :disabled=\"!ui.online\" @click=\"action('refresh')\">\n          Refresh\n        </button>\n        <button v-if=\"ui.watch||ui.paused\" @click=\"action('pause')\">\n          {{ui.paused?'Resume':'Pause'}}\n        </button>\n      </div>\n      <p v-if=\"ui.issue\" class=\"lite-warning\">{{ui.issue}}</p>\n      <details :open=\"ui.issue==='conflict'\" v-if=\"ui.issue||ui.dirty\">\n        <summary>Resolve changes</summary>\n        <div class=\"lite-controls\">\n          <button @click=\"ui.paused || action('pause')\">Keep my edits</button\n          ><button @click=\"action('incoming')\">Open incoming copy</button\n          ><button @click=\"action('reload')\">Back up and reload</button>\n        </div>\n      </details>\n    </template>\n    <div v-else class=\"lite-meta\">\n      Open through Lite to enable sync and history.\n    </div>\n  </section>\n  <section>\n    <div class=\"lite-row\">\n      <h4>References</h4>\n      <span class=\"lite-meta\"\n        >{{ui.scope==='session'?'Shared':'Project'}} ·\n        {{ui.pictures.length}}/8</span\n      >\n    </div>\n    <input\n      ref=\"picker\"\n      hidden\n      type=\"file\"\n      multiple\n      accept=\"image/png\"\n      @change=\"attach\"\n    />\n    <div class=\"lite-pictures\">\n      <div v-for=\"pic in ui.pictures\" :key=\"pic.uuid\">\n        <img\n          :src=\"'data:image/png;base64,'+pic.data\"\n          @click=\"showPictures([pic])\"\n          title=\"Enlarge\"\n        />\n        <input\n          type=\"text\"\n          v-model.trim=\"pic.name\"\n          maxlength=\"60\"\n          aria-label=\"Reference label\"\n        />\n        <div class=\"lite-controls\">\n          <button @click=\"choose(pic)\">Replace</button\n          ><button @click=\"removePicture(pic)\">Remove</button>\n        </div>\n      </div>\n    </div>\n    <button class=\"lite-drop\" @click=\"choose(null)\">\n      {{ui.pictures.length?'Add PNG':'Drop PNGs or choose files'}}\n    </button>\n  </section>\n  <section v-if=\"ui.managed\">\n    <div class=\"lite-controls\">\n      <button @click=\"ui.historyOpen?ui.historyOpen=false:action('history')\">\n        {{ui.historyOpen?'Hide history':'Revision history'}}\n      </button>\n      <button @click=\"action('snapshot')\" :disabled=\"!ui.online\">\n        Snapshot\n      </button>\n    </div>\n    <div v-if=\"ui.historyOpen\">\n      <div class=\"lite-meta\" v-if=\"ui.compare.length\">\n        Select a second preview to compare.\n      </div>\n      <div v-for=\"(item,i) in ui.history\" :key=\"item.time+i\" class=\"lite-card\">\n        <img\n          v-if=\"item.preview\"\n          :src=\"'data:image/png;base64,'+item.preview\"\n          @click=\"showPictures([item])\"\n          title=\"Enlarge\"\n        />\n        <div class=\"lite-row\">\n          <b>{{item.category}}</b\n          ><span :title=\"item.time\">{{relative(item.time)}}</span>\n        </div>\n        <div>{{item.client}}</div>\n        <div v-if=\"item.counts\" class=\"lite-meta\">\n          {{item.counts.elements}} parts · {{item.counts.textures}} textures\n        </div>\n        <div class=\"lite-controls\">\n          <button @click=\"action('recover',i)\">Open copy</button\n          ><button\n            v-if=\"item.preview\"\n            @click=\"compare(item)\"\n            :class=\"{on:ui.compare.includes(item)}\"\n          >\n            Compare</button\n          ><button @click=\"action('export',i)\">Export</button>\n        </div>\n      </div>\n    </div>\n  </section>\n  <section>\n    <div class=\"lite-row\">\n      <h4>Activity</h4>\n      <button v-if=\"ui.events.length\" @click=\"ui.events=[]\">Clear</button>\n    </div>\n    <div class=\"lite-meta\" v-if=\"!ui.events.length\">No requests yet</div>\n    <div class=\"lite-feed\">\n      <div v-for=\"event in ui.events\" :title=\"event.who\" class=\"lite-row\">\n        <span :class=\"{'lite-warning':event.error}\">{{event.title}}</span\n        ><small>{{relative(event.time)}}</small>\n      </div>\n    </div>\n  </section>\n  <details>\n    <summary>Settings · {{ui.roots.length}} allowed folders</summary>\n    <button @click=\"action('folder')\">Allow folder</button>\n    <div v-for=\"(root,i) in ui.roots\" class=\"lite-card\">\n      {{root}} <button @click=\"action('remove',i)\">Remove</button>\n    </div>\n    <div>Lite 0.2.1 · Port {{ui.port}}</div>\n    <input\n      v-if=\"!ui.enabled\"\n      type=\"number\"\n      min=\"1024\"\n      max=\"65535\"\n      v-model.number=\"ui.port\"\n    />\n  </details>\n  <button @click=\"action('connection')\">\n    {{ui.enabled?'Disconnect':'Connect'}}\n  </button>\n</div>",
+      template: "<div class=\"lite-dashboard\" @dragover.prevent @drop.prevent=\"attach\">\n  <div class=\"lite-row\">\n    <strong\n      ><i class=\"lite-dot\" :class=\"{live:ui.online}\"></i>{{ui.status}}</strong\n    >\n    <span class=\"lite-tag\" :class=\"{working:ui.busy}\"\n      >{{ui.busy || (ui.online?'Idle':'Offline')}}</span\n    >\n  </div>\n  <details>\n    <summary>{{sessionSummary}} · {{relative(ui.last)}}</summary>\n    <div v-for=\"c in ui.sessions\" :key=\"c.id\" class=\"lite-card\">\n      <b>{{c.name}}</b> {{c.version}} · {{c.id.slice(0,6)}}\n      <div>{{modelText(c)}}</div>\n      <input\n        v-if=\"!c.model\"\n        type=\"text\"\n        maxlength=\"60\"\n        placeholder=\"Optional model label\"\n        :value=\"ui.aliases[c.id] || c.alias\"\n        @change=\"$set(ui.aliases,c.id,$event.target.value.trim())\"\n      />\n      <button @click=\"sessionAccess(c)\">\n        {{ui.blocked.includes(c.id)?'Allow session':'Block session'}}\n      </button>\n    </div>\n  </details>\n  <div v-if=\"active\" class=\"lite-grid\">\n    <span>Client</span\n    ><b\n      >{{active.name}} {{active.version}}\n      {{ui.blocked.includes(active.id)?'(blocked)':''}}</b\n    >\n    <span>Model</span><b>{{modelText(active)}}</b>\n  </div>\n  <p class=\"lite-warning\" v-if=\"ui.error\">{{ui.error}}</p>\n  <p v-if=\"ui.notice\">{{ui.notice}}</p>\n  <section>\n    <h4>Active project</h4>\n    <strong>{{ui.project}}</strong>\n    <div class=\"lite-meta\">{{ui.stats.join(' · ')}}</div>\n    <template v-if=\"ui.managed\">\n      <div class=\"lite-row lite-meta\">\n        <span :title=\"ui.updated\">{{relative(ui.updated)}}</span\n        ><code>{{ui.revision}}</code>\n      </div>\n      <div v-if=\"ui.dirty\" class=\"lite-warning\">Local edits</div>\n      <div class=\"lite-controls\">\n        <button\n          :class=\"{on:ui.watch}\"\n          :aria-pressed=\"ui.watch\"\n          @click=\"action('watch')\"\n        >\n          Auto refresh {{ui.watch?'on':'off'}}\n        </button>\n        <button :disabled=\"!ui.online\" @click=\"action('refresh')\">\n          Refresh\n        </button>\n        <button v-if=\"ui.watch||ui.paused\" @click=\"action('pause')\">\n          {{ui.paused?'Resume':'Pause'}}\n        </button>\n      </div>\n      <p v-if=\"ui.issue\" class=\"lite-warning\">{{ui.issue}}</p>\n      <details :open=\"ui.issue==='conflict'\" v-if=\"ui.issue||ui.dirty\">\n        <summary>Resolve changes</summary>\n        <div class=\"lite-controls\">\n          <button @click=\"ui.paused || action('pause')\">Keep my edits</button\n          ><button @click=\"action('incoming')\">Open incoming copy</button\n          ><button @click=\"action('reload')\">Back up and reload</button>\n        </div>\n      </details>\n    </template>\n    <div v-else class=\"lite-meta\">\n      Open through Lite to enable sync and history.\n    </div>\n  </section>\n  <section v-if=\"ui.managed\">\n    <h4>Select &amp; Instruct</h4>\n    <div class=\"lite-meta\">{{ui.selectionLabel}}</div>\n    <textarea v-model=\"ui.draft\" maxlength=\"4096\" rows=\"2\" placeholder=\"Describe the change to this selection\" @keydown.stop></textarea>\n    <div class=\"lite-controls\">\n      <button :disabled=\"!ui.draft.trim()\" @click=\"instructionAction('add')\">Add instruction</button>\n      <button v-if=\"instructionGroups.some(g=>g.status==='pending')\" @click=\"instructionAction('copy')\">Copy AI prompt</button>\n    </div>\n    <p v-if=\"ui.instructionError\" class=\"lite-warning\">{{ui.instructionError}}</p>\n    <details v-for=\"g in instructionGroups\" :key=\"g.status\" :open=\"!['completed','archived'].includes(g.status)\">\n      <summary>{{g.label}} ({{g.items.length}})</summary>\n      <div class=\"lite-card\" v-for=\"r in g.items\" :key=\"r.id\">\n        <strong :title=\"r.targets.map(t=>t.name).join(', ')\">{{targetLabel(r.targets)}}</strong>\n        <template v-if=\"ui.editId===r.id && r.status!=='working'\">\n          <textarea v-model=\"ui.editText\" maxlength=\"4096\" rows=\"3\" @keydown.stop></textarea>\n          <button @click=\"instructionAction('edit',r)\">Save as pending</button>\n          <button @click=\"ui.editId=''\">Cancel</button>\n        </template>\n        <template v-else>\n          <div>{{r.text}}</div>\n          <div class=\"lite-warning\" v-if=\"r.reason\">{{r.reason}}</div>\n          <div v-if=\"r.status==='interrupted'\" class=\"lite-warning\">Check the model before retrying.</div>\n          <button v-if=\"r.status==='working'\" @click=\"instructionAction('interrupt',r)\">Release for review</button>\n          <div v-else class=\"lite-controls\">\n            <button v-if=\"r.status==='interrupted'\" @click=\"instructionAction('done',r)\">Mark complete</button>\n            <button v-if=\"r.status!=='pending'\" @click=\"instructionAction('reopen',r)\">Reopen</button>\n            <button @click=\"ui.editText=r.text;ui.editId=r.id\">Edit</button>\n            <button v-if=\"r.status==='pending'\" @click=\"instructionAction('retarget',r)\">Use current selection</button>\n            <button @click=\"instructionAction('duplicate',r)\">Duplicate</button>\n            <button v-if=\"r.status!=='archived'\" @click=\"instructionAction('archive',r)\">Archive</button>\n            <button @click=\"instructionAction('delete',r)\">Delete</button>\n          </div>\n        </template>\n      </div>\n    </details>\n  </section>\n  <section>\n    <div class=\"lite-row\">\n      <h4>References</h4>\n      <span class=\"lite-meta\"\n        >{{ui.scope==='session'?'Shared':'Project'}} ·\n        {{ui.pictures.length}}/8</span\n      >\n    </div>\n    <input\n      ref=\"picker\"\n      hidden\n      type=\"file\"\n      multiple\n      accept=\"image/png\"\n      @change=\"attach\"\n    />\n    <div class=\"lite-pictures\">\n      <div v-for=\"pic in ui.pictures\" :key=\"pic.uuid\">\n        <img\n          :src=\"'data:image/png;base64,'+pic.data\"\n          @click=\"showPictures([pic])\"\n          title=\"Enlarge\"\n        />\n        <input\n          type=\"text\"\n          v-model.trim=\"pic.name\"\n          maxlength=\"60\"\n          aria-label=\"Reference label\"\n        />\n        <div class=\"lite-controls\">\n          <button @click=\"choose(pic)\">Replace</button\n          ><button @click=\"removePicture(pic)\">Remove</button>\n        </div>\n      </div>\n    </div>\n    <button class=\"lite-drop\" @click=\"choose(null)\">\n      {{ui.pictures.length?'Add PNG':'Drop PNGs or choose files'}}\n    </button>\n  </section>\n  <section v-if=\"ui.managed\">\n    <div class=\"lite-controls\">\n      <button @click=\"ui.historyOpen?ui.historyOpen=false:action('history')\">\n        {{ui.historyOpen?'Hide history':'Revision history'}}\n      </button>\n      <button @click=\"action('snapshot')\" :disabled=\"!ui.online\">\n        Snapshot\n      </button>\n    </div>\n    <div v-if=\"ui.historyOpen\">\n      <div class=\"lite-meta\" v-if=\"ui.compare.length\">\n        Select a second preview to compare.\n      </div>\n      <div v-for=\"(item,i) in ui.history\" :key=\"item.time+i\" class=\"lite-card\">\n        <img\n          v-if=\"item.preview\"\n          :src=\"'data:image/png;base64,'+item.preview\"\n          @click=\"showPictures([item])\"\n          title=\"Enlarge\"\n        />\n        <div class=\"lite-row\">\n          <b>{{item.category}}</b\n          ><span :title=\"item.time\">{{relative(item.time)}}</span>\n        </div>\n        <div>{{item.client}}</div>\n        <div v-if=\"item.counts\" class=\"lite-meta\">\n          {{item.counts.elements}} parts · {{item.counts.textures}} textures\n        </div>\n        <div class=\"lite-controls\">\n          <button @click=\"action('recover',i)\">Open copy</button\n          ><button\n            v-if=\"item.preview\"\n            @click=\"compare(item)\"\n            :class=\"{on:ui.compare.includes(item)}\"\n          >\n            Compare</button\n          ><button @click=\"action('export',i)\">Export</button>\n        </div>\n      </div>\n    </div>\n  </section>\n  <section>\n    <div class=\"lite-row\">\n      <h4>Activity</h4>\n      <button v-if=\"ui.events.length\" @click=\"ui.events=[]\">Clear</button>\n    </div>\n    <div class=\"lite-meta\" v-if=\"!ui.events.length\">No requests yet</div>\n    <div class=\"lite-feed\">\n      <div v-for=\"event in ui.events\" :title=\"event.who\" class=\"lite-row\">\n        <span :class=\"{'lite-warning':event.error}\">{{event.title}}</span\n        ><small>{{relative(event.time)}}</small>\n      </div>\n    </div>\n  </section>\n  <details>\n    <summary>Settings · {{ui.roots.length}} allowed folders</summary>\n    <button @click=\"action('folder')\">Allow folder</button>\n    <div v-for=\"(root,i) in ui.roots\" class=\"lite-card\">\n      {{root}} <button @click=\"action('remove',i)\">Remove</button>\n    </div>\n    <div>Lite 0.2.1 · Port {{ui.port}}</div>\n    <input\n      v-if=\"!ui.enabled\"\n      type=\"number\"\n      min=\"1024\"\n      max=\"65535\"\n      v-model.number=\"ui.port\"\n    />\n  </details>\n  <button @click=\"action('connection')\">\n    {{ui.enabled?'Disconnect':'Connect'}}\n  </button>\n</div>",
     },
   })
 }
