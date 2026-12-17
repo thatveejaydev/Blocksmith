@@ -1,0 +1,188 @@
+<div class="lite-dashboard" @dragover.prevent @drop.prevent="attach">
+  <div class="lite-row">
+    <strong
+      ><i class="lite-dot" :class="{live:ui.online}"></i>{{ui.status}}</strong
+    >
+    <span class="lite-tag" :class="{working:ui.busy}"
+      >{{ui.busy || (ui.online?'Idle':'Offline')}}</span
+    >
+  </div>
+  <details>
+    <summary>{{sessionSummary}} · {{relative(ui.last)}}</summary>
+    <div v-for="c in ui.sessions" :key="c.id" class="lite-card">
+      <b>{{c.name}}</b> {{c.version}} · {{c.id.slice(0,6)}}
+      <div>{{modelText(c)}}</div>
+      <input
+        v-if="!c.model"
+        type="text"
+        maxlength="60"
+        placeholder="Optional model label"
+        :value="ui.aliases[c.id] || c.alias"
+        @change="$set(ui.aliases,c.id,$event.target.value.trim())"
+      />
+      <button @click="sessionAccess(c)">
+        {{ui.blocked.includes(c.id)?'Allow session':'Block session'}}
+      </button>
+    </div>
+  </details>
+  <div v-if="active" class="lite-grid">
+    <span>Client</span
+    ><b
+      >{{active.name}} {{active.version}}
+      {{ui.blocked.includes(active.id)?'(blocked)':''}}</b
+    >
+    <span>Model</span><b>{{modelText(active)}}</b>
+  </div>
+  <p class="lite-warning" v-if="ui.error">{{ui.error}}</p>
+  <p v-if="ui.notice">{{ui.notice}}</p>
+  <section>
+    <h4>Active project</h4>
+    <strong>{{ui.project}}</strong>
+    <div class="lite-meta">{{ui.stats.join(' · ')}}</div>
+    <template v-if="ui.managed">
+      <div class="lite-row lite-meta">
+        <span :title="ui.updated">{{relative(ui.updated)}}</span
+        ><code>{{ui.revision}}</code>
+      </div>
+      <div v-if="ui.dirty" class="lite-warning">Local edits</div>
+      <div class="lite-controls">
+        <button
+          :class="{on:ui.watch}"
+          :aria-pressed="ui.watch"
+          @click="action('watch')"
+        >
+          Auto refresh {{ui.watch?'on':'off'}}
+        </button>
+        <button :disabled="!ui.online" @click="action('refresh')">
+          Refresh
+        </button>
+        <button v-if="ui.watch||ui.paused" @click="action('pause')">
+          {{ui.paused?'Resume':'Pause'}}
+        </button>
+      </div>
+      <p v-if="ui.issue" class="lite-warning">{{ui.issue}}</p>
+      <details :open="ui.issue==='conflict'" v-if="ui.issue||ui.dirty">
+        <summary>Resolve changes</summary>
+        <div class="lite-controls">
+          <button @click="ui.paused || action('pause')">Keep my edits</button
+          ><button @click="action('incoming')">Open incoming copy</button
+          ><button @click="action('reload')">Back up and reload</button>
+        </div>
+      </details>
+    </template>
+    <div v-else class="lite-meta">
+      Open through Lite to enable sync and history.
+    </div>
+  </section>
+  <section>
+    <div class="lite-row">
+      <h4>References</h4>
+      <span class="lite-meta"
+        >{{ui.scope==='session'?'Shared':'Project'}} ·
+        {{ui.pictures.length}}/8</span
+      >
+    </div>
+    <input
+      ref="picker"
+      hidden
+      type="file"
+      multiple
+      accept="image/png"
+      @change="attach"
+    />
+    <div class="lite-pictures">
+      <div v-for="pic in ui.pictures" :key="pic.uuid">
+        <img
+          :src="'data:image/png;base64,'+pic.data"
+          @click="showPictures([pic])"
+          title="Enlarge"
+        />
+        <input
+          type="text"
+          v-model.trim="pic.name"
+          maxlength="60"
+          aria-label="Reference label"
+        />
+        <div class="lite-controls">
+          <button @click="choose(pic)">Replace</button
+          ><button @click="removePicture(pic)">Remove</button>
+        </div>
+      </div>
+    </div>
+    <button class="lite-drop" @click="choose(null)">
+      {{ui.pictures.length?'Add PNG':'Drop PNGs or choose files'}}
+    </button>
+  </section>
+  <section v-if="ui.managed">
+    <div class="lite-controls">
+      <button @click="ui.historyOpen?ui.historyOpen=false:action('history')">
+        {{ui.historyOpen?'Hide history':'Revision history'}}
+      </button>
+      <button @click="action('snapshot')" :disabled="!ui.online">
+        Snapshot
+      </button>
+    </div>
+    <div v-if="ui.historyOpen">
+      <div class="lite-meta" v-if="ui.compare.length">
+        Select a second preview to compare.
+      </div>
+      <div v-for="(item,i) in ui.history" :key="item.time+i" class="lite-card">
+        <img
+          v-if="item.preview"
+          :src="'data:image/png;base64,'+item.preview"
+          @click="showPictures([item])"
+          title="Enlarge"
+        />
+        <div class="lite-row">
+          <b>{{item.category}}</b
+          ><span :title="item.time">{{relative(item.time)}}</span>
+        </div>
+        <div>{{item.client}}</div>
+        <div v-if="item.counts" class="lite-meta">
+          {{item.counts.elements}} parts · {{item.counts.textures}} textures
+        </div>
+        <div class="lite-controls">
+          <button @click="action('recover',i)">Open copy</button
+          ><button
+            v-if="item.preview"
+            @click="compare(item)"
+            :class="{on:ui.compare.includes(item)}"
+          >
+            Compare</button
+          ><button @click="action('export',i)">Export</button>
+        </div>
+      </div>
+    </div>
+  </section>
+  <section>
+    <div class="lite-row">
+      <h4>Activity</h4>
+      <button v-if="ui.events.length" @click="ui.events=[]">Clear</button>
+    </div>
+    <div class="lite-meta" v-if="!ui.events.length">No requests yet</div>
+    <div class="lite-feed">
+      <div v-for="event in ui.events" :title="event.who" class="lite-row">
+        <span :class="{'lite-warning':event.error}">{{event.title}}</span
+        ><small>{{relative(event.time)}}</small>
+      </div>
+    </div>
+  </section>
+  <details>
+    <summary>Settings · {{ui.roots.length}} allowed folders</summary>
+    <button @click="action('folder')">Allow folder</button>
+    <div v-for="(root,i) in ui.roots" class="lite-card">
+      {{root}} <button @click="action('remove',i)">Remove</button>
+    </div>
+    <div>Lite 0.2.1 · Port {{ui.port}}</div>
+    <input
+      v-if="!ui.enabled"
+      type="number"
+      min="1024"
+      max="65535"
+      v-model.number="ui.port"
+    />
+  </details>
+  <button @click="action('connection')">
+    {{ui.enabled?'Disconnect':'Connect'}}
+  </button>
+</div>

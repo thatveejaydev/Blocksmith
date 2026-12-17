@@ -1,0 +1,15 @@
+import fs from 'node:fs'
+const code = ['files', 'editor', 'render', 'dashboard', 'panel', 'bridge']
+  .map((f) => fs.readFileSync('plugin/' + f + '.js', 'utf8'))
+  .join('\n')
+  .replace('__PANEL_HTML__', () =>
+    JSON.stringify(fs.readFileSync('plugin/panel.html', 'utf8').trim()),
+  )
+  .replace('__PANEL_CSS__', () =>
+    JSON.stringify(fs.readFileSync('plugin/panel.css', 'utf8').trim()),
+  )
+fs.mkdirSync('dist', { recursive: true })
+fs.writeFileSync(
+  'dist/blocksmith_lite.js',
+  "// Blocksmith Lite, MIT\n(()=>{\n'use strict';\n" + code + '\n})();\n',
+)

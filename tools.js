@@ -1,0 +1,108 @@
+import { z } from 'zod'
+const str = z.string().min(1).max(4096),
+  flag = z.boolean().optional()
+const project = str.optional(),
+  revision = str.optional(),
+  watch = flag,
+  target = str.optional()
+const vec = z.array(z.number()).length(3)
+const view = z.enum([
+  'current',
+  'iso',
+  'north',
+  'south',
+  'east',
+  'west',
+  'top',
+  'bottom',
+])
+const size = z.int().min(32).max(2048).optional()
+export const tools = {
+  bb_status: [
+    'Connection, workspace for new files, allowed folders and tabs.',
+    {},
+  ],
+  bb_open: [
+    'Open or refresh an absolute .bbmodel path, or focus a handle.',
+    { path: str.optional(), project, watch },
+  ],
+  bb_refresh: [
+    'Check registered source and PNGs for changes.',
+    { project: str, revision, watch },
+  ],
+  bb_inspect: [
+    'Read project data. For references, target an image ID or unique label.',
+    {
+      project,
+      revision,
+      section: z
+        .enum([
+          'summary',
+          'selection',
+          'hierarchy',
+          'transforms',
+          'uv',
+          'textures',
+          'animations',
+          'reference',
+        ])
+        .optional(),
+      target,
+      depth: z.int().min(0).optional(),
+      cursor: str.optional(),
+      limit: z.int().min(1).max(200).optional(),
+      pixels: flag,
+    },
+  ],
+  bb_render: [
+    'Render PNGs in Blockbench. Width and height are per view.',
+    {
+      project,
+      revision,
+      views: z.array(view).min(1).max(12).optional(),
+      camera: z
+        .strictObject({
+          position: vec,
+          target: vec,
+          projection: z.enum(['orthographic', 'perspective']),
+          span: z.number().positive().optional(),
+          fov: z.number().min(1).max(175).optional(),
+        })
+        .optional(),
+      width: size,
+      height: size,
+      target,
+      animation: str.optional(),
+      times: z.array(z.number().nonnegative()).min(1).max(24).optional(),
+      background: z
+        .string()
+        .regex(/^#[a-fA-F0-9]{6}$/)
+        .optional(),
+      layout: z.enum(['sheet', 'separate']).optional(),
+      destination: str.optional(),
+    },
+  ],
+  bb_export: [
+    'Compile portable .bbmodel to a new absolute destination.',
+    {
+      project: str,
+      revision,
+      destination: str,
+      codec: z.literal('bbmodel').optional(),
+      overwrite: flag,
+      dryRun: flag,
+      includeTextures: z.literal(true).optional(),
+    },
+  ],
+}
+export const definitions = Object.entries(tools).map(
+  ([name, [description, shape]]) => ({
+    name,
+    description,
+    inputSchema: z.toJSONSchema(z.strictObject(shape)),
+  }),
+)
+export function validate(name, args) {
+  if (!Object.hasOwn(tools, name)) throw Error('Unknown tool')
+  return z.strictObject(tools[name][1]).parse(args)
+}

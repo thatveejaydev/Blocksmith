@@ -1,0 +1,1393 @@
+// Blocksmith Lite, MIT
+(()=>{
+'use strict';
+const fs = require('fs'),
+  path = require('path'),
+  cryptoLite = require('crypto')
+const home = path.join(require('os').homedir(), '.blocksmith-lite')
+const cache = path.join(home, 'history')
+const keyOf = (p) => (path.sep === '\\' ? p.toLowerCase() : p)
+const hash = (data) =>
+  cryptoLite.createHash('sha256').update(data).digest('hex')
+const id = () => cryptoLite.randomUUID()
+const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+function fail(code, message = code) {
+  throw Object.assign(Error(message), { code })
+}
+let roots = JSON.parse(localStorage.getItem('lite_roots') || '[]')
+function local(p) {
+  if (!path.isAbsolute(p) || /^[\\/]{2}/.test(p) || p.slice(2).includes(':'))
+    fail('blocked_path', 'Absolute local paths only')
+  return path.normalize(p)
+}
+function png(b) {
+  if (
+    b.length < 33 ||
+    b.readUInt32BE(0) !== 0x89504e47 ||
+    b.readUInt32BE(16) * b.readUInt32BE(20) > 16777216
+  )
+    fail('invalid_png')
+  return 'data:image/png;base64,' + b.toString('base64')
+}
+
+const requests = new Map()
+function io(op, ...args) {
+  checkpoint()
+  if (!online) fail('disconnected')
+  const request = id()
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      requests.delete(request)
+      reject(Error('File service timed out'))
+    }, 15000)
+    requests.set(request, (m) => {
+      clearTimeout(timer)
+      requests.delete(request)
+      if (m.error) reject(Object.assign(Error(m.error.message), m.error))
+      else resolve(m.value)
+    })
+    socket.send(
+      JSON.stringify({
+        request,
+        op,
+        args,
+        allowed: roots,
+        protectedPaths: [
+          ...[...docs.values()].flatMap((d) => d.deps),
+          ...ModelProject.all.map((t) => t.save_path).filter(Boolean),
+        ],
+      }),
+    )
+  })
+}
+const stable = (p) => io('stable', p)
+const saveHistory = (...args) => io('backup', ...args)
+const publish = (p, b, ...args) =>
+  io('publish', p, b.toString('base64'), ...args)
+
+const docs = new Map()
+const current = () => [...docs.values()].find((d) => d.tab === Project)
+const allNodes = () => [...Group.all, ...Outliner.elements]
+function lineage(n) {
+  const names = []
+  while (n && typeof n === 'object') {
+    names.unshift([n.type || 'group', n.name])
+    n = n.parent
+  }
+  return names
+}
+function mark(n) {
+  return n && { uuid: n.uuid, path: JSON.stringify(lineage(n)) }
+}
+function match(m, list) {
+  if (!m) return
+  const same = list.find((n) => n.uuid === m.uuid)
+  if (same) return same
+  const found = list.filter((n) => JSON.stringify(lineage(n)) === m.path)
+  if (found.length === 1) return found[0]
+}
+function unique(name, list) {
+  const a = list.filter((n) => n.uuid === name || n.name === name)
+  if (a.length !== 1)
+    fail(a.length ? 'ambiguous_target' : 'unknown_target', name)
+  return a[0]
+}
+function capture() {
+  const v = Preview.selected
+  return {
+    camera: {
+      position: v.camera.position.toArray(),
+      target: v.controls.target.toArray(),
+      zoom: v.camera.zoom,
+      projection: v.camera.isOrthographicCamera
+        ? 'orthographic'
+        : 'perspective',
+    },
+    selected: [...Group.multi_selected, ...Outliner.selected].map(mark),
+    hidden: allNodes()
+      .filter((n) => n.visibility === false)
+      .map(mark),
+    mode: Modes.selected,
+    texture: mark(Texture.selected),
+    clip: mark(Animation.selected),
+    time: Timeline.time,
+    playing: Timeline.playing,
+  }
+}
+function restore(state) {
+  const lost = []
+  if (state.mode && Modes.selected !== state.mode) state.mode.select()
+  const nodes = allNodes()
+  for (const m of state.hidden) {
+    const n = match(m, nodes)
+    if (n) n.visibility = false
+    else lost.push('visibility:' + m.uuid)
+  }
+  Canvas.updateVisibility()
+  unselectAll()
+  for (const m of state.selected) {
+    const n = match(m, nodes)
+    if (n) n.select({ ctrlKey: true })
+    else lost.push('selection:' + m.uuid)
+  }
+  const tex = match(state.texture, Texture.all)
+  if (tex) tex.select()
+  else if (state.texture) lost.push('texture')
+  const clip = match(state.clip, Animation.all)
+  if (clip) {
+    clip.select()
+    Timeline.setTime(Math.min(clip.length, state.time))
+    if (Modes.animate) Animator.preview()
+    if (state.playing && !Timeline.playing) Timeline.start()
+  } else if (state.clip) lost.push('animation')
+  Preview.selected.loadAnglePreset(state.camera)
+  Preview.selected.controls.update()
+  return lost
+}
+function compiled() {
+  const m = Codecs.project.compile({
+    raw: true,
+    bitmaps: true,
+    absolute_paths: false,
+  })
+  for (const t of m.textures) {
+    delete t.path
+    delete t.relative_path
+  }
+  return JSON.stringify(m)
+}
+function fingerprint() {
+  const model = JSON.parse(compiled())
+  // Entering Animate creates empty bone tracks for every unkeyed group.
+  for (const clip of model.animations || [])
+    for (const [key, track] of Object.entries(clip.animators || {})) {
+      if (
+        track.type === 'bone' &&
+        !track.keyframes?.length &&
+        !track.rotation_global &&
+        !track.quaternion_interpolation
+      )
+        delete clip.animators[key]
+    }
+  return hash(
+    JSON.stringify(model, (k, v) =>
+      ['selected', 'isOpen', 'open'].includes(k) ? undefined : v,
+    ),
+  )
+}
+function audit(d) {
+  if (!d || d.tab !== Project)
+    fail('inactive_project', 'Focus the managed tab first')
+  if (Project.save_path !== d.source) fail('source_changed')
+  const h = fingerprint()
+  if (h !== d.live) {
+    d.live = h
+    d.revision = id()
+  }
+  d.dirty =
+    h !== d.baseline ||
+    !Project.saved ||
+    Texture.all.some((t) => !t.saved) ||
+    !!Undo.current_save
+  return d
+}
+function summary(d) {
+  return {
+    project: d.handle,
+    tab: d.tab.uuid,
+    name: d.tab.name,
+    revision: d.revision,
+    format: d.tab.format.id,
+    dirty: d.dirty,
+    watch: d.watch,
+    paused: d.paused,
+    issue: d.issue,
+    lastRefresh: d.last,
+    counts: d.counts,
+  }
+}
+function guard(d, a) {
+  audit(d)
+  if (a.revision && a.revision !== d.revision) fail('stale_revision')
+}
+function checkpoint() {
+  if (context && (context.cancelled || Date.now() > context.deadline))
+    fail('cancelled')
+}
+async function stage(data, source, copy = false, assertReady = () => {}) {
+  const m = JSON.parse(data),
+    before = Project
+  const decoded = await Promise.all(
+    (m.textures || []).map(async (t) => {
+      const im = new Image()
+      im.src = t.source
+      await im.decode()
+      return im
+    }),
+  )
+  checkpoint()
+  if (Project !== before) fail('busy', 'Active tab changed')
+  assertReady()
+  const prior = new Set(ModelProject.all)
+  let tab
+  try {
+    Codecs.project.load(m, { path: source, no_file: true })
+    tab = Project
+    if (!tab || prior.has(tab)) fail('load_failed')
+    tab.save_path = copy ? '' : source
+    if (copy) tab.name += ' (recovered)'
+    const undoIndex = Undo.index
+    await Promise.all(Texture.all.map((t) => t.img.decode()))
+    checkpoint()
+    if (Project !== tab) fail('busy', 'Active tab changed')
+    if (Undo.current_save || Undo.index !== undoIndex) fail('staging_edited')
+    if (
+      Format.id !== m.meta.model_format ||
+      Texture.all.length !== decoded.length ||
+      Animation.all.length !== (m.animations || []).length ||
+      Outliner.elements.length !== m.elements.length
+    )
+      fail('load_failed')
+    for (const [i, im] of decoded.entries()) {
+      const t = Texture.all[i]
+      if (
+        t.error ||
+        t.img.naturalWidth !== im.width ||
+        t.img.naturalHeight !== im.height ||
+        t.img.src !== im.src
+      )
+        fail('texture_mismatch', t.name)
+      t.saved = true
+    }
+    const elements = new Map(Outliner.elements.map((n) => [n.uuid, n]))
+    for (const e of m.elements) {
+      const n = elements.get(e.uuid)
+      if (
+        !n ||
+        ['origin', 'from', 'to', 'rotation'].some(
+          (k) => e[k] && JSON.stringify(n[k]) !== JSON.stringify(e[k]),
+        )
+      )
+        fail('geometry_mismatch', e.name)
+      if (e.type !== 'mesh' && !n.box_uv)
+        for (const [side, f] of Object.entries(e.faces || {})) {
+          if (
+            f.uv &&
+            JSON.stringify(n.faces[side]?.uv) !== JSON.stringify(f.uv)
+          )
+            fail('uv_mismatch', e.name)
+        }
+    }
+    for (const clip of m.animations || []) {
+      const live = Animation.all.find((x) => x.uuid === clip.uuid)
+      if (!live) fail('animation_mismatch', clip.name)
+      for (const [key, track] of Object.entries(clip.animators || {})) {
+        const keys = live.animators[key]?.keyframes || []
+        if (
+          track.keyframes?.some(
+            (k) =>
+              !keys.some((x) => x.channel === k.channel && x.time === k.time),
+          )
+        )
+          fail('animation_mismatch', clip.name)
+      }
+    }
+    tab.saved = !copy
+    return tab
+  } catch (e) {
+    const created = tab || ModelProject.all.find((t) => !prior.has(t))
+    if (created && !prior.has(created)) {
+      if (e.code === 'staging_edited') {
+        created.saved = false
+        created.save_path = ''
+      } else await created.close(true)
+    }
+    throw e
+  }
+}
+async function sync(d, a, source = d?.source, backup = false) {
+  const automatic = a.automatic
+  const ensureRunning = () => {
+    checkpoint()
+    if (!online || (automatic && (!d.watch || d.paused))) fail('cancelled')
+  }
+  ensureRunning()
+  if (d) guard(d, a)
+  const active = Project,
+    previous = d?.revision
+  const c = await stable(source)
+  checkpoint()
+  if (Project !== active) fail('busy')
+  let state
+  if (d) {
+    guard(d, a)
+    if (a.watch !== undefined) {
+      d.watch = a.watch
+      d.paused = false
+    }
+    if (c.digest === d.digest && !backup) {
+      d.deps = c.deps
+      d.issue = null
+      return { ...summary(d), status: 'unchanged' }
+    }
+    if (d.dirty && !backup) {
+      d.issue = 'conflict'
+      d.paused = true
+      await saveHistory(source, c.data, 'incoming', {
+        client: actor(context?.client),
+      })
+      return { ...summary(d), status: 'conflict' }
+    }
+    if (Undo.current_save || Project.locked || Project.EditSession) fail('busy')
+    state = capture()
+    if (backup)
+      await saveHistory(source, compiled(), 'manual', snapshotInfo('Artist'))
+  }
+  const tab = await stage(c.data, c.source, false, () => {
+    ensureRunning()
+    if (d) {
+      guard(d, { revision: previous })
+      if ((d.dirty && !backup) || Undo.current_save) fail('dirty_project')
+      state = capture()
+    }
+  })
+  let committed = false
+  try {
+    const lost = state ? restore(state) : []
+    const live = fingerprint()
+    await io(
+      'accept',
+      source,
+      c.digest,
+      snapshotInfo(automatic ? 'Auto refresh' : undefined),
+    )
+    ensureRunning()
+    if (Project !== tab) fail('busy')
+    if (Undo.current_save || !tab.saved || fingerprint() !== live)
+      fail('staging_edited')
+    checkpoint()
+    if (d) {
+      if (!d.tab.select()) fail('busy')
+      guard(d, { revision: previous })
+      if ((d.dirty && !backup) || Undo.current_save) fail('dirty_project')
+      if (!tab.select()) fail('busy')
+    }
+    if (d) {
+      const index = ModelProject.all.indexOf(d.tab)
+      if (!(await d.tab.close(true))) fail('busy')
+      ModelProject.all.splice(ModelProject.all.indexOf(tab), 1)
+      ModelProject.all.splice(index, 0, tab)
+    } else d = { handle: id(), watch: a.watch || false }
+    committed = true
+    Object.assign(d, {
+      tab,
+      source: c.source,
+      deps: c.deps,
+      digest: c.digest,
+      baseline: live,
+      live,
+      dirty: false,
+      paused: false,
+      issue: null,
+      last: new Date().toISOString(),
+      revision: id(),
+      counts: {
+        elements: tab.elements.length,
+        textures: tab.textures.length,
+        animations: tab.animations.length,
+      },
+    })
+    docs.set(d.handle, d)
+    return {
+      ...summary(d),
+      previous,
+      status: previous ? 'applied' : 'opened',
+      lost,
+    }
+  } finally {
+    if (!committed) {
+      const focused = Project
+      if (!tab.saved || (tab === Project && Undo.current_save)) {
+        tab.save_path = ''
+        tab.saved = false
+      } else await tab.close(true)
+      if (focused === tab && active && ModelProject.all.includes(active))
+        active.select()
+    }
+  }
+}
+function sweep() {
+  for (const [k, d] of docs)
+    if (!ModelProject.all.includes(d.tab) || d.tab.save_path !== d.source) {
+      docs.delete(k)
+      refs.delete(k)
+    }
+}
+async function dispatch(name, a) {
+  sweep()
+  if (name === 'bb_status') {
+    const folders = await io('workspaces').catch((e) => {
+      if (e.code !== 'invalid_operation') throw e
+      // A 0.2.0 host can remain alive until the last client exits.
+      return {
+        workspace: null,
+        allowedFolders: [...roots],
+        workspaceIssue: 'Restart Lite server to verify folders',
+      }
+    })
+    if (current()) audit(current())
+    return {
+      connected: true,
+      version: '0.2.1',
+      blockbench: Blockbench.version,
+      ...folders,
+      active: current()?.handle,
+      tabs: [...docs.values()].map(summary),
+      unmanaged: ModelProject.all.length - docs.size,
+      formats: ['free', 'bedrock'],
+      codecs: ['bbmodel'],
+    }
+  }
+  if (name === 'bb_inspect' && a.section === 'reference') return reference(a)
+  let d = a.project ? docs.get(a.project) : current()
+  if (a.project && !d) fail('unknown_project')
+  if (name === 'bb_open') {
+    if (!!a.project === !!a.path)
+      fail('invalid_arguments', 'Specify path or project')
+    const p = a.path ? await io('checked', a.path) : d.source
+    d = [...docs.values()].find((x) => keyOf(x.source) === keyOf(p))
+    if (
+      !d &&
+      ModelProject.all.some(
+        (x) => x.save_path && keyOf(x.save_path) === keyOf(p),
+      )
+    )
+      fail(
+        'unmanaged_tab',
+        'Close the existing tab before opening through Lite',
+      )
+    if (d && !d.tab.select()) fail('busy')
+    return sync(d, a, p)
+  }
+  if (!d) fail('unknown_project')
+  if (name === 'bb_refresh') {
+    if (a.watch === false) d.watch = false
+    try {
+      return await sync(d, a)
+    } catch (e) {
+      d.issue = e.message
+      throw e
+    }
+  }
+  guard(d, a)
+  const revision = d.revision
+  let result
+  if (name === 'bb_inspect') result = inspect(d, a)
+  if (name === 'bb_render') result = render(a)
+  if (name === 'bb_export') {
+    const data = compiled()
+    guard(d, { revision })
+    checkpoint()
+    result = {
+      manifest: [
+        await publish(
+          a.destination,
+          Buffer.from(data),
+          '.bbmodel',
+          a.overwrite,
+          a.dryRun,
+        ),
+      ],
+    }
+  }
+  guard(d, { revision })
+  checkpoint()
+  if (result?.images && a.destination) {
+    if (result.images.length !== 1)
+      fail('invalid_arguments', 'Use a sheet for a single destination')
+    result.manifest = [
+      await publish(
+        a.destination,
+        Buffer.from(result.images[0], 'base64'),
+        '.png',
+      ),
+    ]
+    delete result.images
+  }
+  return { project: d.handle, revision, ...result }
+}
+function inspect(d, a) {
+  const section = a.section || 'summary'
+  if (section === 'summary') return summary(d)
+  let list = allNodes()
+  if (section === 'selection')
+    list = [...Group.multi_selected, ...Outliner.selected]
+  if (section === 'textures') list = Texture.all
+  if (section === 'animations') list = JSON.parse(compiled()).animations || []
+  if (a.target) {
+    const n = unique(a.target, list)
+    list =
+      section === 'hierarchy'
+        ? list.filter((x) => x === n || x.isChildOf?.(n))
+        : [n]
+  }
+  if (a.depth !== undefined)
+    list = list.filter((n) => lineage(n).length <= a.depth + 1)
+  const token = hash(
+    JSON.stringify([
+      d.revision,
+      section,
+      a.target,
+      a.depth,
+      list.map((n) => n.uuid),
+    ]),
+  )
+  const [key, start] = a.cursor?.split(':') || [token, '0']
+  if (key !== token || !/^\d+$/.test(start)) fail('stale_cursor')
+  const end = Number(start) + (a.limit || 50)
+  const items = list.slice(Number(start), end).map((n) => {
+    const info = {
+      uuid: n.uuid,
+      name: n.name,
+      type: n.type || 'group',
+      path: lineage(n),
+    }
+    if (section === 'animations') return n
+    if (section === 'textures')
+      return { uuid: n.uuid, name: n.name, width: n.width, height: n.height }
+    if (section === 'hierarchy') return info
+    if (section === 'uv')
+      return {
+        ...info,
+        faces:
+          n.faces &&
+          Object.fromEntries(
+            Object.entries(n.faces).map(([k, f]) => [
+              k,
+              { uv: f.uv, texture: f.texture, rotation: f.rotation },
+            ]),
+          ),
+      }
+    n.mesh?.updateWorldMatrix(true, true)
+    const box = n.mesh && new THREE.Box3().setFromObject(n.mesh)
+    return {
+      ...info,
+      origin: n.origin,
+      rotation: n.rotation,
+      from: n.from,
+      to: n.to,
+      world: n.mesh?.matrixWorld.toArray(),
+      bounds:
+        box && !box.isEmpty() ? [box.min.toArray(), box.max.toArray()] : null,
+      textures: [
+        ...new Set(
+          Object.values(n.faces || {})
+            .map((f) => f.texture)
+            .filter(Boolean),
+        ),
+      ],
+    }
+  })
+  return { items, cursor: end < list.length ? token + ':' + end : undefined }
+}
+
+const directions = {
+  north: [0, 0, -1],
+  south: [0, 0, 1],
+  east: [1, 0, 0],
+  west: [-1, 0, 0],
+  top: [0, 1, 0.0001],
+  bottom: [0, -1, 0.0001],
+  iso: [1, 0.75, -1],
+}
+function render(a) {
+  const width = a.width || 768,
+    height = a.height || width
+  const views = a.views || [a.camera ? 'custom' : 'iso'],
+    times = a.times || [null]
+  const count = views.length * times.length
+  if (count * width * height > 16777216 || count > 32 || (a.camera && a.views))
+    fail('invalid_arguments', 'Image budget or camera conflict')
+  const part = a.target && unique(a.target, allNodes())
+  const clip = a.animation
+    ? unique(a.animation, Animation.all)
+    : a.times && Animation.selected
+  if (a.times && !clip) fail('unknown_animation')
+  const saved = capture(),
+    v = Preview.selected,
+    r = v.renderer
+  const originalSize = r.getSize(new THREE.Vector2()),
+    ratio = r.getPixelRatio()
+  const background = Canvas.scene.background
+  const visible = Outliner.elements.map((n) => [n, n.mesh?.visible])
+  const images = [],
+    frames = []
+  const sheet = count > 1 && a.layout !== 'separate'
+  const cols = Math.ceil(Math.sqrt(count)),
+    canvas = document.createElement('canvas')
+  canvas.width = width * cols
+  canvas.height = (height + 22) * Math.ceil(count / cols)
+  const ctx = canvas.getContext('2d')
+  try {
+    if (clip) {
+      Timeline.pause()
+      Modes.options.animate.select()
+      clip.select()
+    }
+    const nodes = Outliner.elements.filter(
+      (n) => !part || n === part || n.isChildOf?.(part),
+    )
+    const box = new THREE.Box3()
+    function pose(t) {
+      if (clip) {
+        Timeline.setTime(t ?? 0)
+        Animator.preview()
+      }
+      Canvas.scene.updateMatrixWorld(true)
+      if (part)
+        for (const [n] of visible)
+          if (n.mesh && !nodes.includes(n)) n.mesh.visible = false
+    }
+    for (const t of times) {
+      pose(t)
+      // Exclude transient child objects such as selection outlines and handles.
+      for (const { mesh } of nodes) {
+        if (!mesh?.visible || !mesh.geometry) continue
+        mesh.geometry.computeBoundingBox()
+        box.union(
+          mesh.geometry.boundingBox.clone().applyMatrix4(mesh.matrixWorld),
+        )
+      }
+    }
+    const center = box.getCenter(new THREE.Vector3()),
+      span = Math.max(1, box.getSize(new THREE.Vector3()).length() * 1.12)
+    r.setPixelRatio(1)
+    r.setSize(width, height, false)
+    Canvas.scene.background = a.background
+      ? new THREE.Color(a.background)
+      : null
+    for (const view of views)
+      for (const time of times) {
+        checkpoint()
+        pose(time)
+        const aspect = width / height
+        let cam
+        if (view === 'current') {
+          cam = v.camera.clone()
+          if (cam.isPerspectiveCamera) cam.aspect = aspect
+          else {
+            cam.right = cam.top * aspect
+            cam.left = -cam.right
+          }
+        } else {
+          const opt = a.camera || {},
+            h = opt.span || span / Math.min(1, aspect)
+          cam =
+            opt.projection === 'perspective'
+              ? new THREE.PerspectiveCamera(opt.fov || 45, aspect, 0.01, 100000)
+              : new THREE.OrthographicCamera(
+                  (-h * aspect) / 2,
+                  (h * aspect) / 2,
+                  h / 2,
+                  -h / 2,
+                  0.01,
+                  100000,
+                )
+          if (a.camera) cam.position.fromArray(opt.position)
+          else
+            cam.position
+              .copy(center)
+              .addScaledVector(
+                new THREE.Vector3(...directions[view]).normalize(),
+                span * 2,
+              )
+          cam.lookAt(opt.target ? new THREE.Vector3(...opt.target) : center)
+        }
+        cam.updateProjectionMatrix()
+        const target =
+          a.camera?.target ||
+          (view === 'current' ? saved.camera.target : center.toArray())
+        const camera = {
+          position: cam.position.toArray(),
+          target,
+          projection: cam.isPerspectiveCamera ? 'perspective' : 'orthographic',
+          span: cam.isOrthographicCamera
+            ? (cam.top - cam.bottom) / cam.zoom
+            : undefined,
+          fov: cam.fov,
+        }
+        Canvas.withoutGizmos(() => r.render(Canvas.scene, cam))
+        const i = frames.length
+        if (sheet) {
+          const x = (i % cols) * width,
+            y = Math.floor(i / cols) * (height + 22)
+          ctx.drawImage(r.domElement, x, y)
+          ctx.fillStyle = '#202126'
+          ctx.fillRect(x, y + height, width, 22)
+          ctx.fillStyle = 'white'
+          ctx.font = '13px sans-serif'
+          ctx.fillText(
+            view + (time == null ? '' : ' ' + time + 's'),
+            x + 5,
+            y + height + 16,
+          )
+        } else images.push(r.domElement.toDataURL().split(',')[1])
+        frames.push({ view, time, camera })
+      }
+    if (sheet) images.push(canvas.toDataURL().split(',')[1])
+    if (images.some((i) => !i)) fail('render_failed')
+    return {
+      images,
+      frames,
+      width: sheet ? canvas.width : width,
+      height: sheet ? canvas.height : height,
+    }
+  } finally {
+    Canvas.scene.background = background
+    r.setPixelRatio(ratio)
+    r.setSize(originalSize.x, originalSize.y, false)
+    for (const [n, value] of visible) if (n.mesh) n.mesh.visible = value
+    if (clip) restore(saved)
+    v.render()
+  }
+}
+
+const ui = {
+  port: Number(localStorage.getItem('lite_port') || 9394),
+  status: 'Waiting',
+  enabled: true,
+  online: false,
+  sessions: [],
+  active: '',
+  last: 0,
+  busy: '',
+  now: Date.now(),
+  events: [],
+  error: '',
+  notice: '',
+  roots: [...roots],
+  watch: false,
+  paused: false,
+  managed: false,
+  history: [],
+  historyOpen: false,
+  compare: [],
+  handle: '',
+  project: '',
+  stats: [],
+  revision: '',
+  updated: '',
+  issue: '',
+  dirty: false,
+  scope: 'session',
+  pictures: [],
+  aliases: {},
+  blocked: [],
+  replacing: null,
+}
+const blocked = new Set(),
+  refs = new Map()
+const verbs = {
+  bb_open: 'Opening project',
+  bb_refresh: 'Checking files',
+  bb_inspect: 'Inspecting project',
+  bb_render: 'Rendering',
+  bb_export: 'Exporting',
+  bb_status: 'Checking status',
+}
+const outcomes = {
+  bb_open: 'Project opened',
+  bb_refresh: 'Project refreshed',
+  bb_inspect: 'Inspected project',
+  bb_render: 'Rendered PNG',
+  bb_export: 'Exported project',
+  bb_status: 'Checked status',
+}
+function updateSessions(list) {
+  ui.sessions = list
+  if (!list.some((c) => c.id === ui.active)) ui.active = list[0]?.id || ''
+}
+function clearSessions() {
+  updateSessions([])
+  ui.busy = ''
+}
+function sessionAccess(c) {
+  if (blocked.has(c.id)) blocked.delete(c.id)
+  else {
+    blocked.add(c.id)
+    for (const job of jobs.values())
+      if (job.client?.id === c.id) job.cancelled = true
+  }
+  ui.blocked = [...blocked]
+}
+function modelText(c) {
+  if (c.model) return c.model + ' (reported)'
+  const alias = ui.aliases[c.id] || c.alias
+  return alias ? alias + ' (label)' : 'Not reported'
+}
+function actor(c) {
+  if (!c) return 'Unidentified client'
+  const model = c.model || ui.aliases[c.id] || c.alias
+  return c.name + (model ? ' / ' + model + (c.model ? '' : ' (label)') : '')
+}
+function relative(time) {
+  if (!time) return 'No activity'
+  const sec = Math.max(
+    0,
+    Math.floor((ui.now - new Date(time).getTime()) / 1000),
+  )
+  if (sec < 5) return 'Just now'
+  if (sec < 60) return sec + 's ago'
+  if (sec < 3600) return Math.floor(sec / 60) + 'm ago'
+  if (sec < 86400) return Math.floor(sec / 3600) + 'h ago'
+  return new Date(time).toLocaleDateString()
+}
+function logEvent(title, who = 'Artist', error = false) {
+  ui.events.unshift({ title, who, time: Date.now(), error })
+  ui.events.splice(30)
+}
+function logCall(m, r, e) {
+  const status = r?.status
+  let title = outcomes[m.name]
+  if (status === 'unchanged') title = 'Checked project · unchanged'
+  if (status === 'applied') title = 'Project refreshed'
+  if (status === 'conflict') title = 'Edit conflict'
+  if (m.name === 'bb_export' && m.args.dryRun) title = 'Checked export'
+  if (e) title = verbs[m.name] + ' · ' + (e.code || 'failed')
+  if (
+    m.name === 'bb_status' &&
+    !e &&
+    ui.events[0]?.title === title &&
+    ui.events[0].who === actor(m.client)
+  )
+    ui.events.shift()
+  logEvent(title, actor(m.client), !!e || status === 'conflict')
+}
+function snapshotInfo(client) {
+  const info = { client: client || actor(context?.client) }
+  try {
+    info.preview = render({ width: 240, height: 168, views: ['iso'] }).images[0]
+  } catch {
+    /* A missing preview must never invalidate a recoverable model. */
+  }
+  return info
+}
+function quantity(n, label) {
+  return n + ' ' + label + (n === 1 ? '' : 's')
+}
+function updatePanel(d) {
+  ui.now = Date.now()
+  ui.online = online
+  ui.status = online
+    ? 'Connected'
+    : enabled
+      ? 'Waiting for server'
+      : 'Disconnected'
+  ui.enabled = enabled
+  ui.watch = !!d?.watch
+  ui.paused = !!d?.paused
+  ui.managed = !!d
+  const handle = d?.handle || ''
+  if (ui.handle !== handle) {
+    ui.handle = handle
+    ui.history = []
+    ui.historyOpen = false
+    ui.compare = []
+    ui.replacing = null
+    ui.notice = ''
+  }
+  ui.project = Project?.name || 'No active project'
+  ui.stats = Project
+    ? [
+        quantity(Cube.all.length, 'cube'),
+        quantity(Group.all.length, 'group'),
+        quantity(Texture.all.length, 'texture'),
+        quantity(Animation.all.length, 'animation'),
+      ]
+    : []
+  const revision = d?.revision?.slice(0, 8) || ''
+  if (d && ui.historyOpen && revision !== ui.revision) {
+    historyList(d).catch((e) => {
+      ui.error = e.message
+    })
+  }
+  ui.revision = revision
+  ui.updated = d?.last || ''
+  ui.issue = d?.issue || ''
+  ui.dirty =
+    !!Project &&
+    (!Project.saved || Texture.all.some((t) => !t.saved) || !!d?.dirty)
+  ui.scope = handle && refs.has(handle) ? handle : 'session'
+  ui.pictures = refs.get(ui.scope) || []
+}
+function reference(a) {
+  const d = a.project ? docs.get(a.project) : current()
+  if (a.project && !d) fail('unknown_project')
+  if (d) guard(d, a)
+  const scope = d && refs.has(d.handle) ? d.handle : 'session'
+  const list = refs.get(scope) || []
+  if (!list.length) fail('missing_reference')
+  const item = a.target ? unique(a.target, list) : list[0]
+  return {
+    project: d?.handle,
+    revision: d?.revision,
+    scope,
+    selected: item.uuid,
+    references: list.map(({ uuid, name }) => ({ id: uuid, label: name })),
+    images: a.pixels ? [item.data] : [],
+  }
+}
+async function attach(event) {
+  const files = Array.from(
+    event.target.files || event.dataTransfer?.files || [],
+  )
+  if (event.target.type === 'file') event.target.value = ''
+  const replace = event.dataTransfer ? null : ui.replacing
+  ui.replacing = null
+  const handle = current()?.handle
+  const key = replace?.key || handle || 'session'
+  ui.error = ''
+  try {
+    if (!files.length) return
+    const incoming = []
+    if (files.length > 8 || (replace && files.length > 1))
+      fail('Choose up to eight PNGs or one replacement')
+    for (const file of files) {
+      if (file.type !== 'image/png' || file.size > 8388608)
+        fail('Choose a PNG under 8 MiB')
+      const image = new Image()
+      image.src = png(Buffer.from(await file.arrayBuffer()))
+      await image.decode()
+      incoming.push({
+        uuid: id(),
+        name: file.name.replace(/\.png$/i, '').slice(0, 60),
+        data: image.src.split(',')[1],
+      })
+    }
+    if (handle !== current()?.handle) fail('Active project changed')
+    const list = [...(refs.get(key) || [])]
+    if (replace) {
+      const item = list.find((i) => i.uuid === replace.id)
+      if (!item) fail('Reference removed')
+      item.data = incoming[0].data
+    } else list.push(...incoming)
+    if (list.length > 8) fail('Maximum eight references per scope')
+    refs.set(key, list)
+    updatePanel(current())
+  } catch (e) {
+    ui.error = e.message
+  }
+}
+function removePicture(pic) {
+  const list = refs.get(ui.scope)?.filter((x) => x !== pic) || []
+  if (list.length) refs.set(ui.scope, list)
+  else refs.delete(ui.scope)
+  updatePanel(current())
+}
+let viewer, styles
+function hideViewer() {
+  viewer?.remove()
+  viewer = null
+}
+function showPictures(images) {
+  hideViewer()
+  const dialog = (viewer = document.createElement('dialog'))
+  dialog.className = 'lite-zoom'
+  const close = document.createElement('button')
+  close.textContent = 'Close'
+  close.onclick = hideViewer
+  dialog.append(close)
+  const row = document.createElement('div')
+  for (const item of images) {
+    const figure = document.createElement('figure'),
+      img = new Image(),
+      caption = document.createElement('figcaption')
+    img.src = 'data:image/png;base64,' + (item.data || item.preview)
+    img.onclick = () => img.classList.toggle('large')
+    caption.textContent =
+      item.name ||
+      new Date(item.time).toLocaleString() +
+        ' · ' +
+        (item.client || item.category)
+    figure.append(img, caption)
+    row.append(figure)
+  }
+  dialog.append(row)
+  document.body.append(dialog)
+  dialog.onclose = () => dialog.remove()
+  dialog.showModal()
+}
+function compare(item) {
+  const i = ui.compare.indexOf(item)
+  if (i >= 0) ui.compare.splice(i, 1)
+  else ui.compare.push(item)
+  if (ui.compare.length === 2) {
+    showPictures(ui.compare)
+    ui.compare = []
+  }
+}
+async function historyList(d) {
+  const items = await io('history', d.source)
+  if (current() !== d) return
+  ui.history = items
+  ui.historyOpen = true
+  ui.compare = []
+}
+async function exportCopy(d, item) {
+  const folder = Blockbench.pickDirectory({
+    title: 'Choose an allowed destination folder',
+  })
+  if (!folder) return
+  const file = path.join(
+    folder,
+    path.basename(d.source, '.bbmodel') +
+      '-' +
+      item.digest.slice(0, 10) +
+      '.bbmodel',
+  )
+  const bytes = await io('recover', d.source, item.digest)
+  const result = await publish(file, Buffer.from(bytes), '.bbmodel')
+  ui.notice = 'Exported ' + result.path
+}
+
+let watching = false
+function tick() {
+  if (context) return
+  sweep()
+  const d = current()
+  updatePanel(d)
+  if (!online || !d?.watch || d.paused || watching) return
+  watching = true
+  enqueue(
+    async () => {
+      if (!online || !d.watch || d.paused || current() !== d) return
+      const stamp = await io('stamp', ...d.deps)
+      if (d.stamp === stamp && Date.now() - d.scanned < 10000) return
+      d.stamp = stamp
+      d.scanned = Date.now()
+      const r = await sync(d, { automatic: true })
+      if (r.status !== 'unchanged')
+        logEvent(
+          r.status === 'applied' ? 'Project refreshed' : 'Edit conflict',
+          'Auto refresh',
+          r.status === 'conflict',
+        )
+    },
+    { deadline: Date.now() + 30000 },
+  )
+    .catch((e) => {
+      d.issue = e.message
+      d.stamp = null
+    })
+    .finally(() => {
+      watching = false
+    })
+}
+async function action(which, index) {
+  ui.error = ''
+  ui.notice = ''
+  const d = current()
+  if (which === 'connection') {
+    if (enabled) stop()
+    else {
+      localStorage.setItem('lite_port', String(ui.port))
+      enabled = true
+      connect()
+    }
+    return
+  }
+  if (which === 'folder') {
+    const f = Blockbench.pickDirectory({
+      title: 'Allow Lite to read and export here',
+    })
+    if (f) {
+      roots = [...new Set([...roots, local(f)])]
+      ui.roots = [...roots]
+      localStorage.setItem('lite_roots', JSON.stringify(roots))
+    }
+    return
+  }
+  if (which === 'remove') {
+    roots.splice(index, 1)
+    ui.roots = [...roots]
+    localStorage.setItem('lite_roots', JSON.stringify(roots))
+    return
+  }
+  if (!d) return
+  if (which === 'pause') {
+    d.paused = !d.paused
+    d.stamp = null
+    return
+  }
+  if (which === 'watch') {
+    d.watch = !d.watch
+    d.paused = false
+    d.stamp = null
+    return
+  }
+  if (which === 'history') {
+    try {
+      await historyList(d)
+    } catch (e) {
+      ui.error = e.message
+    }
+    return
+  }
+  if (!online) {
+    ui.error = 'Server offline'
+    return
+  }
+  const selected = ui.history[index]
+  await enqueue(
+    async () => {
+      if (d !== current()) fail('busy')
+      if (which === 'snapshot') {
+        audit(d)
+        if (Undo.current_save) fail('busy')
+        await saveHistory(
+          d.source,
+          compiled(),
+          'snapshot',
+          snapshotInfo('Artist'),
+        )
+        logEvent('Saved snapshot')
+        await historyList(d)
+        return
+      }
+      if (which === 'export') return exportCopy(d, selected)
+      if (which === 'incoming')
+        return stage((await stable(d.source)).data, d.source, true)
+      if (which === 'recover') {
+        const item = selected
+        if (item.source !== d.source) fail('unknown_project')
+        const b = await io('recover', d.source, item.digest)
+        return stage(b.toString(), d.source, true)
+      }
+      if (
+        which === 'reload' &&
+        !confirm(
+          'Back up this model and replace the tab with the current disk version?',
+        )
+      )
+        return
+      const result = await sync(d, {}, d.source, which === 'reload')
+      logEvent(
+        'Refresh \u00b7 ' + result.status,
+        'Artist',
+        result.status === 'conflict',
+      )
+      if (ui.historyOpen) await historyList(d)
+    },
+    { deadline: Date.now() + 30000 },
+  ).catch((e) => (ui.error = e.message))
+}
+
+function makePanel() {
+  styles = Blockbench.addCSS(".lite-dashboard {\n  padding: 10px 12px;\n  overflow: auto;\n  overflow-wrap: anywhere;\n  color: var(--color-text);\n  font-size: 13px;\n  line-height: 1.45;\n  height: 100%;\n  min-height: 0;\n}\n.lite-dashboard section {\n  padding: 10px 0;\n  border-top: 1px solid var(--color-border);\n}\n.lite-dashboard h4 {\n  font-size: 11px;\n  letter-spacing: 0.09em;\n  text-transform: uppercase;\n  color: var(--color-subtle_text);\n  margin: 0 0 5px;\n}\n.lite-dashboard details {\n  margin: 7px 0;\n}\n.lite-dashboard summary {\n  cursor: pointer;\n  color: var(--color-accent);\n  padding: 3px 0;\n}\n.lite-dashboard button,\n.lite-zoom button {\n  padding: 3px 8px;\n  min-width: 0;\n  height: auto;\n  min-height: 26px;\n  font-size: 12px;\n  border-radius: 4px;\n  background: var(--color-button);\n  color: var(--color-text);\n  cursor: pointer;\n}\n.lite-dashboard button:hover,\n.lite-dashboard button.on,\n.lite-zoom button:hover {\n  background: var(--color-accent);\n  color: var(--color-accent_text);\n}\n.lite-dashboard button:disabled {\n  opacity: 0.45;\n}\n.lite-dashboard input[hidden] {\n  display: none;\n}\n.lite-dashboard input:not([hidden]) {\n  display: block;\n  width: 100%;\n  background: var(--color-back);\n  color: var(--color-text);\n  margin: 4px 0;\n  padding: 4px;\n}\n.lite-row,\n.lite-controls {\n  display: flex;\n  align-items: center;\n  gap: 5px;\n  flex-wrap: wrap;\n}\n.lite-row {\n  justify-content: space-between;\n}\n.lite-controls {\n  margin: 5px 0;\n}\n.lite-controls button {\n  flex: auto;\n}\n.lite-grid {\n  display: grid;\n  grid-template-columns: auto 1fr;\n  gap: 3px 14px;\n  margin: 6px 0 12px;\n}\n.lite-grid span,\n.lite-meta,\n.lite-feed small {\n  color: var(--color-subtle_text);\n  font-size: 12px;\n}\n.lite-dot {\n  display: inline-block;\n  width: 8px;\n  height: 8px;\n  background: var(--color-subtle_text);\n  border-radius: 50%;\n  margin-right: 7px;\n}\n.lite-dot.live {\n  background: #52c996;\n}\n.lite-tag,\n.lite-dashboard code {\n  font-size: 11px;\n  background: var(--color-back);\n  padding: 2px 6px;\n  border-radius: 5px;\n}\n.lite-tag.working {\n  color: var(--color-accent);\n}\n.lite-warning {\n  color: var(--color-warning);\n  font-weight: 600;\n}\n.lite-card {\n  padding: 7px;\n  margin: 6px 0;\n  background: var(--color-back);\n  border-radius: 5px;\n}\n.lite-dashboard img {\n  width: 100%;\n  height: 123px;\n  object-fit: contain;\n  background: var(--color-back);\n  border-radius: 4px;\n  cursor: zoom-in;\n}\n.lite-pictures {\n  display: grid;\n  grid-template-columns: repeat(auto-fit, minmax(min(135px, 100%), 1fr));\n  gap: 7px;\n}\n.lite-dashboard button.lite-drop {\n  width: 100%;\n  padding: 9px;\n  background: transparent;\n  border: 1px dashed var(--color-subtle_text);\n}\n.lite-feed {\n  max-height: 125px;\n  overflow: auto;\n}\n.lite-feed .lite-row {\n  padding: 3px 0;\n}\ndialog.lite-zoom {\n  position: fixed;\n  inset: 0;\n  margin: auto;\n  width: 88vw;\n  max-width: 96vw;\n  height: auto;\n  max-height: 94vh;\n  padding: 15px;\n  background: var(--color-ui);\n  color: var(--color-text);\n  border: 1px solid var(--color-border);\n  overflow: auto;\n}\n.lite-zoom::backdrop {\n  background: #0009;\n}\n.lite-zoom > div {\n  display: flex;\n  gap: 12px;\n}\n.lite-zoom figure {\n  flex: 1;\n  min-width: 0;\n  text-align: center;\n  overflow: auto;\n  margin: 8px 0;\n}\n.lite-zoom img {\n  display: block;\n  width: 100%;\n  max-height: 75vh;\n  object-fit: contain;\n  cursor: zoom-in;\n  image-rendering: pixelated;\n}\n.lite-zoom img.large {\n  width: 200%;\n  max-height: none;\n  cursor: zoom-out;\n}")
+  return new Panel('blocksmith_lite', {
+    name: 'Blocksmith Lite',
+    icon: 'sync',
+    resizable: true,
+    growable: true,
+    default_position: { slot: 'right_bar', height: 525 },
+    component: {
+      name: 'lite-panel',
+      data() {
+        return { ui }
+      },
+      computed: {
+        sessionSummary() {
+          const total = ui.sessions.length
+          const denied = ui.sessions.filter((c) =>
+            ui.blocked.includes(c.id),
+          ).length
+          return (
+            quantity(total, 'session') +
+            (denied ? ' (' + denied + ' blocked)' : '')
+          )
+        },
+        active() {
+          return ui.sessions.find((c) => c.id === ui.active) || null
+        },
+      },
+      methods: {
+        action,
+        attach,
+        sessionAccess,
+        relative,
+        modelText,
+        compare,
+        showPictures,
+        removePicture,
+        choose(pic) {
+          ui.replacing = pic ? { key: ui.scope, id: pic.uuid } : null
+          this.$refs.picker.click()
+        },
+      },
+      template: "<div class=\"lite-dashboard\" @dragover.prevent @drop.prevent=\"attach\">\n  <div class=\"lite-row\">\n    <strong\n      ><i class=\"lite-dot\" :class=\"{live:ui.online}\"></i>{{ui.status}}</strong\n    >\n    <span class=\"lite-tag\" :class=\"{working:ui.busy}\"\n      >{{ui.busy || (ui.online?'Idle':'Offline')}}</span\n    >\n  </div>\n  <details>\n    <summary>{{sessionSummary}} · {{relative(ui.last)}}</summary>\n    <div v-for=\"c in ui.sessions\" :key=\"c.id\" class=\"lite-card\">\n      <b>{{c.name}}</b> {{c.version}} · {{c.id.slice(0,6)}}\n      <div>{{modelText(c)}}</div>\n      <input\n        v-if=\"!c.model\"\n        type=\"text\"\n        maxlength=\"60\"\n        placeholder=\"Optional model label\"\n        :value=\"ui.aliases[c.id] || c.alias\"\n        @change=\"$set(ui.aliases,c.id,$event.target.value.trim())\"\n      />\n      <button @click=\"sessionAccess(c)\">\n        {{ui.blocked.includes(c.id)?'Allow session':'Block session'}}\n      </button>\n    </div>\n  </details>\n  <div v-if=\"active\" class=\"lite-grid\">\n    <span>Client</span\n    ><b\n      >{{active.name}} {{active.version}}\n      {{ui.blocked.includes(active.id)?'(blocked)':''}}</b\n    >\n    <span>Model</span><b>{{modelText(active)}}</b>\n  </div>\n  <p class=\"lite-warning\" v-if=\"ui.error\">{{ui.error}}</p>\n  <p v-if=\"ui.notice\">{{ui.notice}}</p>\n  <section>\n    <h4>Active project</h4>\n    <strong>{{ui.project}}</strong>\n    <div class=\"lite-meta\">{{ui.stats.join(' · ')}}</div>\n    <template v-if=\"ui.managed\">\n      <div class=\"lite-row lite-meta\">\n        <span :title=\"ui.updated\">{{relative(ui.updated)}}</span\n        ><code>{{ui.revision}}</code>\n      </div>\n      <div v-if=\"ui.dirty\" class=\"lite-warning\">Local edits</div>\n      <div class=\"lite-controls\">\n        <button\n          :class=\"{on:ui.watch}\"\n          :aria-pressed=\"ui.watch\"\n          @click=\"action('watch')\"\n        >\n          Auto refresh {{ui.watch?'on':'off'}}\n        </button>\n        <button :disabled=\"!ui.online\" @click=\"action('refresh')\">\n          Refresh\n        </button>\n        <button v-if=\"ui.watch||ui.paused\" @click=\"action('pause')\">\n          {{ui.paused?'Resume':'Pause'}}\n        </button>\n      </div>\n      <p v-if=\"ui.issue\" class=\"lite-warning\">{{ui.issue}}</p>\n      <details :open=\"ui.issue==='conflict'\" v-if=\"ui.issue||ui.dirty\">\n        <summary>Resolve changes</summary>\n        <div class=\"lite-controls\">\n          <button @click=\"ui.paused || action('pause')\">Keep my edits</button\n          ><button @click=\"action('incoming')\">Open incoming copy</button\n          ><button @click=\"action('reload')\">Back up and reload</button>\n        </div>\n      </details>\n    </template>\n    <div v-else class=\"lite-meta\">\n      Open through Lite to enable sync and history.\n    </div>\n  </section>\n  <section>\n    <div class=\"lite-row\">\n      <h4>References</h4>\n      <span class=\"lite-meta\"\n        >{{ui.scope==='session'?'Shared':'Project'}} ·\n        {{ui.pictures.length}}/8</span\n      >\n    </div>\n    <input\n      ref=\"picker\"\n      hidden\n      type=\"file\"\n      multiple\n      accept=\"image/png\"\n      @change=\"attach\"\n    />\n    <div class=\"lite-pictures\">\n      <div v-for=\"pic in ui.pictures\" :key=\"pic.uuid\">\n        <img\n          :src=\"'data:image/png;base64,'+pic.data\"\n          @click=\"showPictures([pic])\"\n          title=\"Enlarge\"\n        />\n        <input\n          type=\"text\"\n          v-model.trim=\"pic.name\"\n          maxlength=\"60\"\n          aria-label=\"Reference label\"\n        />\n        <div class=\"lite-controls\">\n          <button @click=\"choose(pic)\">Replace</button\n          ><button @click=\"removePicture(pic)\">Remove</button>\n        </div>\n      </div>\n    </div>\n    <button class=\"lite-drop\" @click=\"choose(null)\">\n      {{ui.pictures.length?'Add PNG':'Drop PNGs or choose files'}}\n    </button>\n  </section>\n  <section v-if=\"ui.managed\">\n    <div class=\"lite-controls\">\n      <button @click=\"ui.historyOpen?ui.historyOpen=false:action('history')\">\n        {{ui.historyOpen?'Hide history':'Revision history'}}\n      </button>\n      <button @click=\"action('snapshot')\" :disabled=\"!ui.online\">\n        Snapshot\n      </button>\n    </div>\n    <div v-if=\"ui.historyOpen\">\n      <div class=\"lite-meta\" v-if=\"ui.compare.length\">\n        Select a second preview to compare.\n      </div>\n      <div v-for=\"(item,i) in ui.history\" :key=\"item.time+i\" class=\"lite-card\">\n        <img\n          v-if=\"item.preview\"\n          :src=\"'data:image/png;base64,'+item.preview\"\n          @click=\"showPictures([item])\"\n          title=\"Enlarge\"\n        />\n        <div class=\"lite-row\">\n          <b>{{item.category}}</b\n          ><span :title=\"item.time\">{{relative(item.time)}}</span>\n        </div>\n        <div>{{item.client}}</div>\n        <div v-if=\"item.counts\" class=\"lite-meta\">\n          {{item.counts.elements}} parts · {{item.counts.textures}} textures\n        </div>\n        <div class=\"lite-controls\">\n          <button @click=\"action('recover',i)\">Open copy</button\n          ><button\n            v-if=\"item.preview\"\n            @click=\"compare(item)\"\n            :class=\"{on:ui.compare.includes(item)}\"\n          >\n            Compare</button\n          ><button @click=\"action('export',i)\">Export</button>\n        </div>\n      </div>\n    </div>\n  </section>\n  <section>\n    <div class=\"lite-row\">\n      <h4>Activity</h4>\n      <button v-if=\"ui.events.length\" @click=\"ui.events=[]\">Clear</button>\n    </div>\n    <div class=\"lite-meta\" v-if=\"!ui.events.length\">No requests yet</div>\n    <div class=\"lite-feed\">\n      <div v-for=\"event in ui.events\" :title=\"event.who\" class=\"lite-row\">\n        <span :class=\"{'lite-warning':event.error}\">{{event.title}}</span\n        ><small>{{relative(event.time)}}</small>\n      </div>\n    </div>\n  </section>\n  <details>\n    <summary>Settings · {{ui.roots.length}} allowed folders</summary>\n    <button @click=\"action('folder')\">Allow folder</button>\n    <div v-for=\"(root,i) in ui.roots\" class=\"lite-card\">\n      {{root}} <button @click=\"action('remove',i)\">Remove</button>\n    </div>\n    <div>Lite 0.2.1 · Port {{ui.port}}</div>\n    <input\n      v-if=\"!ui.enabled\"\n      type=\"number\"\n      min=\"1024\"\n      max=\"65535\"\n      v-model.number=\"ui.port\"\n    />\n  </details>\n  <button @click=\"action('connection')\">\n    {{ui.enabled?'Disconnect':'Connect'}}\n  </button>\n</div>",
+    },
+  })
+}
+
+let socket,
+  online = false,
+  enabled = true,
+  retry,
+  context,
+  queue = Promise.resolve(),
+  timer,
+  panel
+const jobs = new Map()
+function enqueue(fn, job) {
+  const task = queue.then(async () => {
+    context = job
+    try {
+      checkpoint()
+      return await fn()
+    } finally {
+      context = null
+    }
+  })
+  queue = task.catch(() => {})
+  return task
+}
+function connect() {
+  if (!enabled) return
+  let key
+  try {
+    key = fs.readFileSync(path.join(home, 'key'), 'utf8')
+  } catch {
+    retry = setTimeout(connect, 1500)
+    return
+  }
+  const sign = (s) =>
+    cryptoLite.createHmac('sha256', key).update(s).digest('hex')
+  const s = (socket = new WebSocket('ws://127.0.0.1:' + ui.port))
+  let verified = false
+  s.onclose = () => {
+    if (s !== socket) return
+    clearSessions()
+    online = false
+    for (const resolve of requests.values())
+      resolve({
+        error: {
+          message: 'File service disconnected',
+          code: 'outcome_unknown',
+        },
+      })
+    for (const j of jobs.values()) j.cancelled = true
+    if (enabled) retry = setTimeout(connect, 1200)
+  }
+  s.onmessage = async (e) => {
+    let m
+    try {
+      m = JSON.parse(e.data)
+      if (!verified) {
+        if (
+          m.version !== 1 ||
+          !m.nonce ||
+          m.proof !== sign('host:' + m.nonce)
+        ) {
+          ui.error = 'Incompatible or unpaired server'
+          return s.close()
+        }
+        verified = true
+        return s.send(
+          JSON.stringify({
+            role: 'editor',
+            version: 1,
+            proof: sign('editor:' + m.nonce),
+          }),
+        )
+      }
+      if (m.ready) {
+        online = true
+        ui.error = m.dashboard
+          ? ''
+          : 'Restart the Lite MCP server for client details'
+        return
+      }
+      if (m.sessions) return updateSessions(m.sessions)
+      if (m.request) return requests.get(m.request)?.(m)
+      if (m.cancel) {
+        const j = jobs.get(m.cancel)
+        if (j) j.cancelled = true
+        return
+      }
+      if (!online || !m.id || !m.deadline) return
+      if (blocked.has(m.client?.id))
+        fail('session_disconnected', 'Session disconnected in Blockbench')
+      jobs.set(m.id, m)
+      const result = await enqueue(async () => {
+        if (blocked.has(m.client?.id)) fail('session_disconnected')
+        ui.busy = verbs[m.name] || m.name
+        ui.active = m.client?.id
+        ui.last = Date.now()
+        try {
+          // Give Vue one paint before synchronous editor work.
+          await delay(16)
+          checkpoint()
+          const result = await dispatch(m.name, m.args)
+          logCall(m, result)
+          return result
+        } catch (e) {
+          logCall(m, null, e)
+          throw e
+        } finally {
+          ui.busy = ''
+          ui.last = Date.now()
+        }
+      }, m)
+      if (s.readyState === 1) s.send(JSON.stringify({ id: m.id, result }))
+    } catch (err) {
+      const code = err.code || 'editor_error'
+      if (s.readyState === 1)
+        s.send(
+          JSON.stringify({
+            id: m?.id,
+            result: {
+              error: {
+                code,
+                message: err.message,
+                retry: ['busy', 'incomplete_write'].includes(code),
+              },
+            },
+          }),
+        )
+    } finally {
+      if (m?.id) jobs.delete(m.id)
+    }
+  }
+}
+function stop() {
+  clearSessions()
+  enabled = false
+  online = false
+  clearTimeout(retry)
+  socket?.close()
+  for (const j of jobs.values()) j.cancelled = true
+  for (const d of docs.values()) d.watch = false
+}
+Plugin.register('blocksmith_lite', {
+  title: 'Blocksmith Lite',
+  author: 'Blocksmith',
+  description: 'Local project synchronization, rendering and export.',
+  icon: 'sync',
+  version: '0.2.1',
+  min_version: '5.2.4',
+  variant: 'desktop',
+  onload() {
+    panel = makePanel()
+    connect()
+    timer = setInterval(tick, 450)
+  },
+  onunload() {
+    stop()
+    clearInterval(timer)
+    panel?.delete()
+    styles?.delete()
+    hideViewer()
+  },
+})
+
+})();

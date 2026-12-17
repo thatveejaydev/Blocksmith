@@ -1,0 +1,331 @@
+import fs from 'node:fs'
+import path from 'node:path'
+import cryptoLite from 'node:crypto'
+import os from 'node:os'
+const home = path.join(os.homedir(), '.blocksmith-lite')
+const cache = path.join(home, 'history')
+const keyOf = (p) => (path.sep === '\\' ? p.toLowerCase() : p)
+const hash = (data) =>
+  cryptoLite.createHash('sha256').update(data).digest('hex')
+const id = () => cryptoLite.randomUUID()
+const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+function fail(code, message = code) {
+  throw Object.assign(Error(message), { code })
+}
+let roots = [],
+  protectedFiles = []
+function local(p) {
+  if (!path.isAbsolute(p) || /^[\\/]{2}/.test(p) || p.slice(2).includes(':'))
+    fail('blocked_path', 'Absolute local paths only')
+  return path.normalize(p)
+}
+function inside(parent, p) {
+  const rel = path.relative(parent, p)
+  return (
+    !path.isAbsolute(rel) && rel !== '..' && !rel.startsWith('..' + path.sep)
+  )
+}
+function checked(p, output = false) {
+  p = local(p)
+  const test = (f) => {
+    if (!roots.some((r) => inside(r, f)) || inside(home, f))
+      fail(
+        'blocked_path',
+        p +
+          ' is outside allowed folders. Check bb_status for workspace and allowedFolders.',
+      )
+  }
+  test(p)
+  if (output && fs.lstatSync(p, { throwIfNoEntry: false })?.isSymbolicLink())
+    fail('blocked_path', p)
+  const real = output
+    ? path.join(fs.realpathSync(path.dirname(p)), path.basename(p))
+    : fs.realpathSync(p)
+  test(local(real))
+  return real
+}
+function read(p, max = 32 * 1024 * 1024) {
+  const st = fs.statSync(p)
+  if (!st.isFile() || st.size > max)
+    fail('unsupported_asset', 'File too large or invalid: ' + p)
+  return fs.readFileSync(p)
+}
+function png(b) {
+  if (
+    b.length < 33 ||
+    b.readUInt32BE(0) !== 0x89504e47 ||
+    b.readUInt32BE(16) * b.readUInt32BE(20) > 16777216
+  )
+    fail('invalid_png')
+  return 'data:image/png;base64,' + b.toString('base64')
+}
+function clean(model, source, hashes) {
+  const format = model.meta?.model_format
+  if (!['free', 'bedrock'].includes(format) || !Array.isArray(model.elements))
+    fail('unsupported_format')
+  for (const k of [
+    'backgrounds',
+    'skin_model',
+    'history',
+    'editor_state',
+    'animation_controllers',
+    'reference_images',
+    'export_options',
+  ]) {
+    if (model[k] && Object.keys(model[k]).length) fail('unsupported_asset', k)
+  }
+  const deps = [source],
+    textures = model.textures || []
+  let bytes = 0
+  for (const t of textures) {
+    if (t.layers?.length) fail('unsupported_asset', 'Texture layers')
+    const link = t.relative_path || t.path
+    let b
+    if (link) {
+      if (/^[\\/]{2}|^[a-z]+:\/\//i.test(link)) fail('blocked_path')
+      const p = checked(path.resolve(path.dirname(source), link))
+      if (!/\.png$/i.test(p)) fail('unsupported_asset', 'Linked PNG required')
+      b = read(p, 16777216)
+      deps.push(p)
+      hashes.set(p, hash(b))
+    } else {
+      if (!/^data:image\/png;base64,[a-z0-9+/]+=*$/i.test(t.source))
+        fail('missing_dependency', t.name)
+      b = Buffer.from(t.source.split(',')[1], 'base64')
+    }
+    bytes += b.length
+    if (bytes > 48 * 1024 * 1024)
+      fail('unsupported_asset', 'Texture budget exceeded')
+    delete t.path
+    delete t.relative_path
+    t.internal = true
+    t.source = png(b)
+  }
+  for (const a of model.animations || []) {
+    if (
+      a.path ||
+      a.animators?.effects?.keyframes?.some((k) =>
+        k.data_points?.some((p) => p.file),
+      )
+    )
+      fail('unsupported_asset', 'External animation media')
+  }
+  const ids = new Set()
+  for (const e of [
+    ...model.elements,
+    ...(model.groups || []),
+    ...textures,
+    ...(model.animations || []),
+  ]) {
+    if (!e.uuid || ids.has(e.uuid))
+      fail('invalid_project', 'Expected unique UUIDs')
+    ids.add(e.uuid)
+  }
+  for (const e of model.elements) {
+    if (!['cube', 'mesh'].includes(e.type || 'cube'))
+      fail('unsupported_asset', e.type)
+    for (const f of Object.values(e.faces || {})) {
+      if (f.texture != null && !textures[f.texture] && f.texture !== false)
+        fail('missing_dependency', 'Face texture')
+    }
+  }
+  return deps
+}
+function candidate(source) {
+  const p = checked(source)
+  if (!/\.bbmodel$/i.test(p)) fail('unsupported_format')
+  const raw = read(p),
+    hashes = new Map([[p, hash(raw)]])
+  const model = JSON.parse(
+    raw.toString('utf8').replace(/^\uFEFF/, ''),
+    (k, v) => {
+      if (['__proto__', 'constructor', 'prototype'].includes(k))
+        fail('invalid_project')
+      return v
+    },
+  )
+  const deps = clean(model, p, hashes),
+    data = JSON.stringify(model)
+  const manifest = p + '.lite.json'
+  if (fs.existsSync(manifest)) {
+    const expected = JSON.parse(read(checked(manifest), 1024 * 1024))
+    for (const [file, digest] of hashes) {
+      const name = path
+        .relative(path.dirname(p), file)
+        .split(path.sep)
+        .join('/')
+      if (expected[name] !== digest)
+        fail('incomplete_write', 'Bundle does not match manifest')
+    }
+    deps.push(manifest)
+  }
+  return { source: p, deps, data, digest: hash(data) }
+}
+async function stable(p) {
+  for (let i = 0; i < 3; i++) {
+    try {
+      const a = candidate(p)
+      await delay(90 * (i + 1))
+      if (candidate(p).digest === a.digest) return a
+    } catch (e) {
+      if (
+        !['ENOENT', 'EBUSY', 'invalid_png', 'incomplete_write'].includes(
+          e.code,
+        ) &&
+        !(e instanceof SyntaxError)
+      )
+        throw e
+      if (i === 2 && e.code === 'ENOENT') fail('missing_dependency', e.path)
+      await delay(100)
+    }
+  }
+  fail('incomplete_write')
+}
+function saveHistory(source, data, category, detail = {}) {
+  const dir = path.join(cache, hash(keyOf(source)))
+  fs.mkdirSync(dir, { recursive: true })
+  const digest = hash(data),
+    blob = path.join(dir, digest + '.bbmodel'),
+    index = path.join(dir, 'index.json')
+  const entries = historyFor(source)
+  if (!fs.existsSync(blob)) {
+    let total = 0
+    for (const d of fs.readdirSync(cache))
+      for (const f of fs.readdirSync(path.join(cache, d)))
+        total += fs.statSync(path.join(cache, d, f)).size
+    if (total + Buffer.byteLength(data) > 512 * 1024 * 1024)
+      fail('cache_full', 'Clear unneeded backups before refreshing')
+    atomic(blob, Buffer.from(data))
+  }
+  if (hash(fs.readFileSync(blob)) !== digest) fail('recovery_required', blob)
+  if (entries[0]?.digest === digest && entries[0].category === category) return
+  const { client, preview } = detail
+  const model = JSON.parse(data)
+  const counts = {
+    elements: model.elements?.length || 0,
+    textures: model.textures?.length || 0,
+    animations: model.animations?.length || 0,
+  }
+  entries.unshift({
+    digest,
+    source,
+    category,
+    time: new Date().toISOString(),
+    counts,
+    client: typeof client === 'string' ? client.slice(0, 160) : undefined,
+    preview:
+      typeof preview === 'string' &&
+      preview.length < 160000 &&
+      preview.startsWith('iVBOR')
+        ? preview
+        : undefined,
+  })
+  const removed = []
+  while (entries.filter((x) => x.category === 'accepted').length > 20)
+    removed.push(
+      ...entries.splice(
+        entries.findLastIndex((x) => x.category === 'accepted'),
+        1,
+      ),
+    )
+  atomic(index, Buffer.from(JSON.stringify(entries)), true)
+  for (const e of removed)
+    if (!entries.some((x) => x.digest === e.digest))
+      fs.rmSync(path.join(dir, e.digest + '.bbmodel'), { force: true })
+}
+function historyFor(source) {
+  const f = path.join(cache, hash(keyOf(source)), 'index.json')
+  return fs.existsSync(f) ? JSON.parse(fs.readFileSync(f, 'utf8')) : []
+}
+function atomic(p, b, overwrite = false) {
+  const temp = p + '.' + id() + '.tmp'
+  try {
+    fs.writeFileSync(temp, b, { flag: 'wx', flush: true })
+    if (hash(fs.readFileSync(temp)) !== hash(b)) fail('write_failed')
+    if (overwrite) fs.renameSync(temp, p)
+    else fs.linkSync(temp, p)
+  } finally {
+    fs.rmSync(temp, { force: true })
+  }
+}
+function publish(dest, b, ext, overwrite = false, dry = false) {
+  const p = checked(dest, true)
+  if (path.extname(p).toLowerCase() !== ext) fail('unsupported_format')
+  if (protectedFiles.some((f) => keyOf(f) === keyOf(p)))
+    fail('protected_source')
+  if (!overwrite && fs.existsSync(p)) fail('output_exists', p)
+  if (!dry) atomic(p, b, overwrite)
+  return { path: p, bytes: b.length, sha256: hash(b), dryRun: dry }
+}
+
+// Resolve each grant independently. A moved folder must not disable other grants.
+function resolveFolders(allowed) {
+  const valid = new Map()
+  for (const folder of allowed) {
+    try {
+      const real = local(fs.realpathSync(local(folder)))
+      if (!inside(home, real) && fs.statSync(real).isDirectory())
+        valid.set(keyOf(real), real)
+    } catch {
+      // Missing or inaccessible grants remain in the panel for the artist to remove.
+    }
+  }
+  return [...valid.values()]
+}
+function discovery() {
+  const workspace =
+    roots.find((folder) => {
+      try {
+        fs.accessSync(folder, fs.constants.W_OK)
+        return true
+      } catch {
+        return false
+      }
+    }) ?? null
+  return { workspace, allowedFolders: roots }
+}
+export async function fileRequest({ op, args, allowed, protectedPaths }) {
+  roots = resolveFolders(allowed)
+  protectedFiles = protectedPaths
+  const [p, data, category] = args
+  switch (op) {
+    case 'workspaces':
+      return discovery()
+    case 'checked':
+      return checked(p)
+    case 'stable':
+      return stable(p)
+    case 'accept': {
+      const c = candidate(p)
+      if (c.digest !== data) fail('incomplete_write')
+      saveHistory(p, c.data, 'accepted', args[2])
+      return true
+    }
+    case 'history':
+      return historyFor(checked(p, true))
+    case 'backup':
+      saveHistory(checked(p, true), data, category, args[3])
+      return true
+    case 'recover': {
+      if (!/^[a-f0-9]{64}$/.test(data)) fail('invalid_arguments')
+      const b = read(
+        path.join(cache, hash(keyOf(checked(p, true))), data + '.bbmodel'),
+        96 * 1024 * 1024,
+      )
+      if (hash(b) !== data) fail('recovery_required')
+      return b.toString()
+    }
+    case 'stamp':
+      return args
+        .map((f) => {
+          const st = fs.statSync(checked(f))
+          return [st.size, st.mtimeMs, st.ctimeMs]
+        })
+        .flat()
+        .join('/')
+    case 'publish':
+      return publish(p, Buffer.from(data, 'base64'), ...args.slice(2))
+    default:
+      fail('invalid_operation')
+  }
+}

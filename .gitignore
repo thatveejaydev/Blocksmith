@@ -1,0 +1,3 @@
+node_modules/\n*.tgz\n*.zip\n
+
+node_modules/

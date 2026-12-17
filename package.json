@@ -1,0 +1,42 @@
+{
+  "name": "blocksmith-lite",
+  "version": "0.2.1",
+  "description": "Local Blockbench project bridge",
+  "main": "server.js",
+  "scripts": {
+    "build": "node build.js",
+    "start": "node server.js",
+    "test": "node --test test/unit.js",
+    "test:live": "node test/live.js",
+    "test:stress": "node test/stress.js"
+  },
+  "license": "MIT",
+  "type": "module",
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.2",
+    "ws": "^8.23.2",
+    "zod": "^4.6.7"
+  },
+  "bin": {
+    "blocksmith-lite": "server.js"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "private": true,
+  "devDependencies": {
+    "prettier": "^3.10.3"
+  },
+  "files": [
+    "dist/blocksmith_lite.js",
+    "plugin",
+    "build.js",
+    "tools.js",
+    "files.js",
+    "server.js",
+    "test",
+    "README.md",
+    "VERIFICATION.md",
+    "LICENSE"
+  ]
+}
