@@ -16,10 +16,11 @@ function saveInstructions(d, rows) {
   localStorage.setItem(instructionKey(d), JSON.stringify(rows))
   if (ui.handle === d.handle) ui.instructions = rows
 }
+function selectedNodes() {
+  return new Set([...Group.multi_selected, ...Outliner.selected])
+}
 function selectedTargets() {
-  return [...new Set([...Group.multi_selected, ...Outliner.selected])].map(
-    ({ uuid, name }) => ({ uuid, name }),
-  )
+  return Array.from(selectedNodes(), ({ uuid, name }) => ({ uuid, name }))
 }
 function targetLabel(targets) {
   if (!targets.length) return 'Select a group or element'
@@ -29,7 +30,25 @@ function targetLabel(targets) {
 }
 function updateInstructions(d) {
   try {
-    ui.selectionLabel = targetLabel(selectedTargets())
+    const nodes = selectedNodes()
+    ui.selectionLabel = nodes.size ? targetLabel([...nodes]) : ''
+    const locks = new Set(ui.protection.map((r) => r.uuid))
+    let covered = 0,
+      inherited = false
+    for (let node of nodes) {
+      while (node && !locks.has(node.uuid)) node = node.parent
+      if (node) {
+        covered++
+        if (!nodes.has(node)) inherited = true
+      }
+    }
+    ui.selectionLock = !covered
+      ? ''
+      : covered < nodes.size
+        ? 'Mixed'
+        : inherited
+          ? 'Inherited'
+          : 'Protected'
     // Reload on tab changes and when a claiming session has left.
     if (
       ui.instructionHandle !== d.handle ||
@@ -119,7 +138,7 @@ async function instructionAction(action, item) {
           d.handle +
           ' to list pending instructions. Claim the listed IDs with their project revision before editing. Apply only claimed edits, preserve unrelated work, refresh and verify in Blockbench, then complete successful IDs and fail others with reasons using the claim token.',
       )
-      ui.notice = 'AI prompt copied'
+      if (ui.handle === d.handle) ui.copiedUntil = Date.now() + 1800
       return
     }
     const i = item ? rows.findIndex((r) => r.id === item.id) : -1

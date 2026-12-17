@@ -1,4 +1,5 @@
 const ui = {
+  compact: false,
   instructions: [],
   protection: [],
   instructionHandle: '',
@@ -6,6 +7,8 @@ const ui = {
   editId: '',
   draft: '',
   selectionLabel: '',
+  selectionLock: '',
+  copiedUntil: 0,
   instructionError: '',
   port: Number(localStorage.getItem('lite_port') || 9394),
   status: 'Waiting',
@@ -150,6 +153,8 @@ function updatePanel(d) {
   if (ui.handle !== handle) {
     ui.handle = handle
     ui.draft = ''
+    ui.copiedUntil = 0
+    ui.selectionLabel = ''
     ui.instructionHandle = ''
     ui.editId = ''
     ui.instructionError = ''
@@ -165,10 +170,10 @@ function updatePanel(d) {
   if (d) updateInstructions(d)
   ui.stats = Project
     ? [
-        quantity(Cube.all.length, 'cube'),
-        quantity(Group.all.length, 'group'),
-        quantity(Texture.all.length, 'texture'),
-        quantity(Animation.all.length, 'animation'),
+        { label: 'Cubes', count: Cube.all.length },
+        { label: 'Groups', count: Group.all.length },
+        { label: 'Textures', count: Texture.all.length },
+        { label: 'Animations', count: Animation.all.length },
       ]
     : []
   const revision = d?.revision?.slice(0, 8) || ''

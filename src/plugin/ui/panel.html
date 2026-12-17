@@ -1,14 +1,26 @@
 <div class="lite-dashboard" @dragover.prevent @drop.prevent="attach">
-  <div class="lite-row">
-    <strong
-      ><i class="lite-dot" :class="{live:ui.online}"></i>{{ui.status}}</strong
+  <div class="lite-row lite-connection">
+    <button
+      class="lite-plain"
+      :aria-expanded="drawer==='sessions'"
+      @click="toggleDrawer('sessions')"
+      title="Sessions and connection"
     >
-    <span class="lite-tag" :class="{working:ui.busy}"
-      >{{ui.busy || (ui.online?'Idle':'Offline')}}</span
+      <i class="lite-dot" :class="{live:ui.online}"></i>{{ui.status}}
+    </button>
+    <span class="lite-meta">{{ui.busy || (ui.online?'Idle':'Offline')}}</span>
+    <button
+      class="lite-plain"
+      aria-label="Settings"
+      title="Settings"
+      :aria-expanded="drawer==='settings'"
+      @click="toggleDrawer('settings')"
     >
+      <i class="material-icons">tune</i>
+    </button>
   </div>
-  <details>
-    <summary>{{sessionSummary}} · {{relative(ui.last)}}</summary>
+  <section v-if="drawer==='sessions'">
+    <b>{{sessionSummary}} · {{relative(ui.last)}}</b>
     <div v-for="c in ui.sessions" :key="c.id" class="lite-card">
       <b>{{c.name}}</b> {{c.version}} · {{c.id.slice(0,6)}}
       <div>{{modelText(c)}}</div>
@@ -24,200 +36,21 @@
         {{ui.blocked.includes(c.id)?'Allow session':'Block session'}}
       </button>
     </div>
-  </details>
-  <div v-if="active" class="lite-grid">
-    <span>Client</span
-    ><b
-      >{{active.name}} {{active.version}}
-      {{ui.blocked.includes(active.id)?'(blocked)':''}}</b
-    >
-    <span>Model</span><b>{{modelText(active)}}</b>
-  </div>
-  <p class="lite-warning" v-if="ui.error">{{ui.error}}</p>
-  <p v-if="ui.notice">{{ui.notice}}</p>
-  <section>
-    <h4>Active project</h4>
-    <strong>{{ui.project}}</strong>
-    <div class="lite-meta">{{ui.stats.join(' · ')}}</div>
-    <template v-if="ui.managed">
-      <div class="lite-row lite-meta">
-        <span :title="ui.updated">{{relative(ui.updated)}}</span
-        ><code>{{ui.revision}}</code>
-      </div>
-      <div v-if="ui.dirty" class="lite-warning">Local edits</div>
-      <div class="lite-controls">
-        <button
-          :class="{on:ui.watch}"
-          :aria-pressed="ui.watch"
-          @click="action('watch')"
-        >
-          Auto refresh {{ui.watch?'on':'off'}}
-        </button>
-        <button :disabled="!ui.online" @click="action('refresh')">
-          Refresh
-        </button>
-        <button v-if="ui.watch||ui.paused" @click="action('pause')">
-          {{ui.paused?'Resume':'Pause'}}
-        </button>
-      </div>
-      <p v-if="ui.issue" class="lite-warning">{{ui.issue}}</p>
-      <details :open="ui.issue==='conflict'" v-if="ui.issue||ui.dirty">
-        <summary>Resolve changes</summary>
-        <div class="lite-controls">
-          <button @click="ui.paused || action('pause')">Keep my edits</button
-          ><button @click="action('incoming')">Open incoming copy</button
-          ><button @click="action('reload')">Back up and reload</button>
-        </div>
-      </details>
-    </template>
-    <div v-else class="lite-meta">
-      Open through Lite to enable sync and history.
-    </div>
-  </section>
-  <section v-if="ui.managed || ui.protection.length">
-    <h4>AI protection ({{ui.protection.length}})</h4>
-    <div class="lite-meta">Geometry and hierarchy only. Includes descendants.</div>
-    <div class="lite-controls">
-      <button v-if="ui.managed" @click="changeProtection('protect')">Protect selection</button>
-      <button v-if="ui.protection.length" @click="changeProtection('unlock')">Unlock selection</button>
-      <button v-if="ui.protection.length" @click="changeProtection('all')">Unlock all</button>
-    </div>
-    <div v-for="part in ui.protection" :key="part.uuid" class="lite-row">
-      <span :title="part.uuid">{{part.name}}</span>
-      <button @click="changeProtection('unlock',part.uuid)">Unlock</button>
-    </div>
-  </section>
-  <section v-if="ui.managed">
-    <h4>Select &amp; Instruct</h4>
-    <div class="lite-meta">{{ui.selectionLabel}}</div>
-    <textarea v-model="ui.draft" maxlength="4096" rows="2" placeholder="Describe the change to this selection" @keydown.stop></textarea>
-    <div class="lite-controls">
-      <button :disabled="!ui.draft.trim()" @click="instructionAction('add')">Add instruction</button>
-      <button v-if="instructionGroups.some(g=>g.status==='pending')" @click="instructionAction('copy')">Copy AI prompt</button>
-    </div>
-    <p v-if="ui.instructionError" class="lite-warning">{{ui.instructionError}}</p>
-    <details v-for="g in instructionGroups" :key="g.status" :open="!['completed','archived'].includes(g.status)">
-      <summary>{{g.label}} ({{g.items.length}})</summary>
-      <div class="lite-card" v-for="r in g.items" :key="r.id">
-        <strong :title="r.targets.map(t=>t.name).join(', ')">{{targetLabel(r.targets)}}</strong>
-        <template v-if="ui.editId===r.id && r.status!=='working'">
-          <textarea v-model="ui.editText" maxlength="4096" rows="3" @keydown.stop></textarea>
-          <button @click="instructionAction('edit',r)">Save as pending</button>
-          <button @click="ui.editId=''">Cancel</button>
-        </template>
-        <template v-else>
-          <div>{{r.text}}</div>
-          <div class="lite-warning" v-if="r.reason">{{r.reason}}</div>
-          <div v-if="r.status==='interrupted'" class="lite-warning">Check the model before retrying.</div>
-          <button v-if="r.status==='working'" @click="instructionAction('interrupt',r)">Release for review</button>
-          <div v-else class="lite-controls">
-            <button v-if="r.status==='interrupted'" @click="instructionAction('done',r)">Mark complete</button>
-            <button v-if="r.status!=='pending'" @click="instructionAction('reopen',r)">Reopen</button>
-            <button @click="ui.editText=r.text;ui.editId=r.id">Edit</button>
-            <button v-if="r.status==='pending'" @click="instructionAction('retarget',r)">Use current selection</button>
-            <button @click="instructionAction('duplicate',r)">Duplicate</button>
-            <button v-if="r.status!=='archived'" @click="instructionAction('archive',r)">Archive</button>
-            <button @click="instructionAction('delete',r)">Delete</button>
-          </div>
-        </template>
-      </div>
-    </details>
-  </section>
-  <section>
-    <div class="lite-row">
-      <h4>References</h4>
-      <span class="lite-meta"
-        >{{ui.scope==='session'?'Shared':'Project'}} ·
-        {{ui.pictures.length}}/8</span
+    <div v-if="active" class="lite-grid">
+      <span>Client</span
+      ><b
+        >{{active.name}} {{active.version}}
+        {{ui.blocked.includes(active.id)?'(blocked)':''}}</b
       >
+      <span>Model</span><b>{{modelText(active)}}</b>
     </div>
-    <input
-      ref="picker"
-      hidden
-      type="file"
-      multiple
-      accept="image/png"
-      @change="attach"
-    />
-    <div class="lite-pictures">
-      <div v-for="pic in ui.pictures" :key="pic.uuid">
-        <img
-          :src="'data:image/png;base64,'+pic.data"
-          @click="showPictures([pic])"
-          title="Enlarge"
-        />
-        <input
-          type="text"
-          v-model.trim="pic.name"
-          maxlength="60"
-          aria-label="Reference label"
-        />
-        <div class="lite-controls">
-          <button @click="choose(pic)">Replace</button
-          ><button @click="removePicture(pic)">Remove</button>
-        </div>
-      </div>
-    </div>
-    <button class="lite-drop" @click="choose(null)">
-      {{ui.pictures.length?'Add PNG':'Drop PNGs or choose files'}}
+
+    <button @click="action('connection')">
+      {{ui.enabled?'Disconnect':'Connect'}}
     </button>
   </section>
-  <section v-if="ui.managed">
-    <div class="lite-controls">
-      <button @click="ui.historyOpen?ui.historyOpen=false:action('history')">
-        {{ui.historyOpen?'Hide history':'Revision history'}}
-      </button>
-      <button @click="action('snapshot')" :disabled="!ui.online">
-        Snapshot
-      </button>
-    </div>
-    <div v-if="ui.historyOpen">
-      <div class="lite-meta" v-if="ui.compare.length">
-        Select a second preview to compare.
-      </div>
-      <div v-for="(item,i) in ui.history" :key="item.time+i" class="lite-card">
-        <img
-          v-if="item.preview"
-          :src="'data:image/png;base64,'+item.preview"
-          @click="showPictures([item])"
-          title="Enlarge"
-        />
-        <div class="lite-row">
-          <b>{{item.category}}</b
-          ><span :title="item.time">{{relative(item.time)}}</span>
-        </div>
-        <div>{{item.client}}</div>
-        <div v-if="item.counts" class="lite-meta">
-          {{item.counts.elements}} parts · {{item.counts.textures}} textures
-        </div>
-        <div class="lite-controls">
-          <button @click="action('recover',i)">Open copy</button
-          ><button
-            v-if="item.preview"
-            @click="compare(item)"
-            :class="{on:ui.compare.includes(item)}"
-          >
-            Compare</button
-          ><button @click="action('export',i)">Export</button>
-        </div>
-      </div>
-    </div>
-  </section>
-  <section>
-    <div class="lite-row">
-      <h4>Activity</h4>
-      <button v-if="ui.events.length" @click="ui.events=[]">Clear</button>
-    </div>
-    <div class="lite-meta" v-if="!ui.events.length">No requests yet</div>
-    <div class="lite-feed">
-      <div v-for="event in ui.events" :title="event.who" class="lite-row">
-        <span :class="{'lite-warning':event.error}">{{event.title}}</span
-        ><small>{{relative(event.time)}}</small>
-      </div>
-    </div>
-  </section>
-  <details>
-    <summary>Settings · {{ui.roots.length}} allowed folders</summary>
+  <section v-if="drawer==='settings'">
+    <h4>Settings · {{ui.roots.length}} allowed folders</h4>
     <button @click="action('folder')">Allow folder</button>
     <div v-for="(root,i) in ui.roots" class="lite-card">
       {{root}} <button @click="action('remove',i)">Remove</button>
@@ -230,8 +63,373 @@
       max="65535"
       v-model.number="ui.port"
     />
-  </details>
-  <button @click="action('connection')">
-    {{ui.enabled?'Disconnect':'Connect'}}
-  </button>
+
+    <button @click="action('connection')">
+      {{ui.enabled?'Disconnect':'Connect'}}
+    </button>
+  </section>
+  <p class="lite-warning" v-if="ui.error">{{ui.error}}</p>
+  <p v-if="ui.notice">{{ui.notice}}</p>
+  <div class="lite-row lite-project">
+    <button
+      class="lite-plain"
+      @click="ui.compact=!ui.compact"
+      :aria-expanded="!ui.compact"
+      :title="ui.project"
+    >
+      <span>{{ui.project}}</span> {{ui.compact?'▸':'▾'}}
+    </button>
+    <button
+      v-if="ui.managed"
+      class="lite-plain"
+      aria-label="Refresh"
+      :title="ui.updated ? 'Refresh · Updated ' + ui.updated : 'Refresh'"
+      :disabled="!ui.online"
+      @click="action('refresh')"
+    >
+      <span class="lite-meta" v-if="ui.updated">{{relative(ui.updated)}}</span>
+      <i class="material-icons">refresh</i>
+    </button>
+  </div>
+  <div v-if="!ui.compact && ui.stats.length" class="lite-stats">
+    <div v-for="stat in ui.stats" :key="stat.label">
+      <strong>{{stat.count}}</strong>
+      <span>{{stat.label}}</span>
+    </div>
+  </div>
+  <template v-if="ui.managed">
+    <div v-show="!ui.compact || ui.paused" class="lite-row lite-meta lite-sync">
+      <button
+        class="lite-plain"
+        role="switch"
+        :aria-checked="ui.watch"
+        @click="action('watch')"
+      >
+        <i class="lite-switch"></i>Auto refresh
+      </button>
+      <button v-if="ui.watch||ui.paused" @click="action('pause')">
+        {{ui.paused?'Resume':'Pause'}}
+      </button>
+    </div>
+    <div v-if="ui.dirty" class="lite-warning">Local edits</div>
+    <p v-if="ui.issue" class="lite-warning">{{ui.issue}}</p>
+    <details :open="ui.issue==='conflict'" v-if="ui.issue||ui.dirty">
+      <summary>Resolve changes</summary>
+      <div class="lite-controls">
+        <button @click="ui.paused || action('pause')">Keep my edits</button
+        ><button @click="action('incoming')">Open incoming copy</button
+        ><button @click="action('reload')">Back up and reload</button>
+      </div>
+    </details>
+  </template>
+  <div v-else class="lite-meta">
+    Open through Lite to enable sync and history.
+  </div>
+
+  <div class="lite-tabs">
+    <button
+      v-for="name in ['Instruct','Project','Activity']"
+      :key="name"
+      :disabled="name==='Instruct'&&!ui.managed"
+      :aria-pressed="currentTab===name"
+      @click="switchTab(name)"
+    >
+      {{name}}
+      <span class="lite-tag" v-if="name==='Instruct' && pendingCount"
+        >{{pendingCount}}</span
+      >
+      <span
+        class="lite-warning lite-tag"
+        v-if="name==='Activity' && errors"
+        title="Errors in recent activity"
+        >{{errors}}</span
+      >
+    </button>
+  </div>
+  <div v-if="currentTab==='Instruct'" @keydown.esc="menu=''">
+    <div class="lite-row">
+      <template v-if="ui.selectionLabel">
+        <span class="lite-meta">Selected</span>
+        <b class="lite-target">{{ui.selectionLabel}}</b>
+      </template>
+      <span v-else class="lite-meta">Select a group or element</span>
+      <button
+        v-if="ui.selectionLabel"
+        class="lite-plain"
+        :title="ui.selectionLock==='Protected'?'Unlock selection':ui.selectionLock?'Manage protection in Project':'Protect geometry and hierarchy'"
+        @click="toggleProtection"
+      >
+        <i class="material-icons">{{ui.selectionLock?'lock':'lock_open'}}</i>
+        {{ui.selectionLock || 'Protect'}}
+      </button>
+    </div>
+    <textarea
+      v-model="ui.draft"
+      maxlength="4096"
+      rows="3"
+      placeholder="Describe the change to this selection"
+      aria-label="New instruction"
+      @keydown.stop
+      @keydown.ctrl.enter.prevent="addDraft"
+    ></textarea>
+    <div class="lite-row">
+      <span class="lite-meta">Ctrl+Enter to add</span>
+      <button
+        :disabled="!ui.draft.trim() || !ui.selectionLabel"
+        @click="addDraft"
+      >
+        + Add instruction
+      </button>
+    </div>
+    <p v-if="ui.instructionError" class="lite-warning">
+      {{ui.instructionError}}
+    </p>
+    <p v-if="!pendingCount" class="lite-meta lite-empty">
+      No pending instructions
+    </p>
+    <div v-if="ui.instructions.length" class="lite-queue">
+      <button
+        v-if="pastCount"
+        class="lite-plain lite-history"
+        :aria-expanded="showPast"
+        @click="showPast=!showPast"
+      >
+        {{showPast?'Hide history':'History'}} · {{pastCount}}
+      </button>
+      <template v-for="g in instructionGroups">
+        <div
+          v-if="!g.past || showPast"
+          :key="g.status"
+          :class="{'lite-past':g.past}"
+        >
+          <b>{{g.label}} · {{g.items.length}}</b>
+          <div class="lite-card" v-for="r in g.items" :key="r.id">
+            <div class="lite-row">
+              <strong :title="r.targets.map(t=>t.name).join(', ')"
+                >{{targetLabel(r.targets)}}</strong
+              >
+              <div v-if="r.status!=='working' && ui.editId!==r.id">
+                <button
+                  class="lite-plain"
+                  title="Edit instruction"
+                  aria-label="Edit instruction"
+                  @click="menu='';ui.editText=r.text;ui.editId=r.id"
+                >
+                  <i class="material-icons">edit</i>
+                </button>
+                <button
+                  class="lite-plain"
+                  title="More actions"
+                  aria-label="More actions"
+                  :aria-expanded="menu===r.id"
+                  @click="menu=menu===r.id?'':r.id"
+                >
+                  •••
+                </button>
+              </div>
+            </div>
+            <template v-if="ui.editId===r.id && r.status!=='working'">
+              <textarea
+                v-model="ui.editText"
+                maxlength="4096"
+                rows="3"
+                @keydown.stop
+              ></textarea>
+              <button @click="instructionAction('edit',r)">
+                Save as pending
+              </button>
+              <button @click="ui.editId=''">Cancel</button>
+            </template>
+            <template v-else>
+              <div>{{r.text}}</div>
+              <div class="lite-warning" v-if="r.reason">{{r.reason}}</div>
+              <div v-if="r.status==='interrupted'" class="lite-warning">
+                Check the model before retrying.
+              </div>
+              <button
+                v-if="r.status==='working'"
+                @click="instructionAction('interrupt',r)"
+              >
+                Release for review
+              </button>
+              <div
+                v-else-if="menu===r.id"
+                class="lite-controls"
+                @click="menu=''"
+              >
+                <button
+                  v-if="r.status==='interrupted'"
+                  @click="instructionAction('done',r)"
+                >
+                  Mark complete
+                </button>
+                <button
+                  v-if="r.status!=='pending'"
+                  @click="instructionAction('reopen',r)"
+                >
+                  Reopen
+                </button>
+                <button
+                  v-if="r.status==='pending'"
+                  @click="instructionAction('retarget',r)"
+                >
+                  Use current selection
+                </button>
+                <button @click="instructionAction('duplicate',r)">
+                  Duplicate
+                </button>
+                <button
+                  v-if="r.status!=='archived'"
+                  @click="instructionAction('archive',r)"
+                >
+                  Archive
+                </button>
+                <button @click="instructionAction('delete',r)">Delete</button>
+              </div>
+            </template>
+          </div>
+
+          <template v-if="g.status==='pending'">
+            <button class="on lite-copy" @click="instructionAction('copy')">
+              <i class="material-icons">content_copy</i>
+              {{ui.copiedUntil>ui.now?'Copied ✓':'Copy AI prompt'}}
+            </button>
+            <div class="lite-meta lite-center">
+              Paste in your AI chat to start the edits.
+            </div>
+          </template>
+        </div>
+      </template>
+    </div>
+  </div>
+  <div v-show="currentTab==='Project'">
+    <section v-if="ui.managed || ui.protection.length">
+      <div class="lite-row">
+        <h4>AI protection</h4>
+        <span class="lite-meta">{{ui.protection.length}} protected</span>
+      </div>
+      <div class="lite-meta">
+        Protect geometry and hierarchy, including child parts.
+      </div>
+      <div class="lite-controls">
+        <button v-if="ui.managed" @click="changeProtection('protect')">
+          Protect selection
+        </button>
+        <button v-if="ui.protection.length" @click="changeProtection('unlock')">
+          Unlock selection
+        </button>
+        <button v-if="ui.protection.length" @click="changeProtection('all')">
+          Unlock all
+        </button>
+      </div>
+      <div v-for="part in ui.protection" :key="part.uuid" class="lite-row">
+        <span :title="part.uuid">{{part.name}}</span>
+        <button @click="changeProtection('unlock',part.uuid)">Unlock</button>
+      </div>
+    </section>
+    <section>
+      <div class="lite-row">
+        <h4>References</h4>
+        <span class="lite-meta"
+          >{{ui.scope==='session'?'Shared':'Project'}} ·
+          {{ui.pictures.length}}/8</span
+        >
+      </div>
+      <input
+        ref="picker"
+        hidden
+        type="file"
+        multiple
+        accept="image/png"
+        @change="attach"
+      />
+      <div class="lite-pictures">
+        <div v-for="pic in ui.pictures" :key="pic.uuid">
+          <img
+            :src="'data:image/png;base64,'+pic.data"
+            @click="showPictures([pic])"
+            title="Enlarge"
+          />
+          <input
+            type="text"
+            v-model.trim="pic.name"
+            maxlength="60"
+            aria-label="Reference label"
+          />
+          <div class="lite-controls">
+            <button @click="choose(pic)">Replace</button
+            ><button @click="removePicture(pic)">Remove</button>
+          </div>
+        </div>
+      </div>
+      <button class="lite-drop" @click="choose(null)">
+        {{ui.pictures.length?'Add PNG':'Drop PNGs or choose files'}}
+      </button>
+    </section>
+    <section v-if="ui.managed">
+      <div class="lite-row">
+        <h4>Revisions</h4>
+        <code>{{ui.revision}}</code>
+      </div>
+      <div class="lite-controls">
+        <button @click="ui.historyOpen?ui.historyOpen=false:action('history')">
+          {{ui.historyOpen?'Hide history':'Revision history'}}
+        </button>
+        <button @click="action('snapshot')" :disabled="!ui.online">
+          Snapshot
+        </button>
+      </div>
+      <div v-if="ui.historyOpen">
+        <div class="lite-meta" v-if="ui.compare.length">
+          Select a second preview to compare.
+        </div>
+        <div
+          v-for="(item,i) in ui.history"
+          :key="item.time+i"
+          class="lite-card"
+        >
+          <img
+            v-if="item.preview"
+            :src="'data:image/png;base64,'+item.preview"
+            @click="showPictures([item])"
+            title="Enlarge"
+          />
+          <div class="lite-row">
+            <b>{{item.category}}</b
+            ><span :title="item.time">{{relative(item.time)}}</span>
+          </div>
+          <div>{{item.client}}</div>
+          <div v-if="item.counts" class="lite-meta">
+            {{item.counts.elements}} parts · {{item.counts.textures}} textures
+          </div>
+          <div class="lite-controls">
+            <button @click="action('recover',i)">Open copy</button
+            ><button
+              v-if="item.preview"
+              @click="compare(item)"
+              :class="{on:ui.compare.includes(item)}"
+            >
+              Compare</button
+            ><button @click="action('export',i)">Export</button>
+          </div>
+        </div>
+      </div>
+    </section>
+  </div>
+  <div v-if="currentTab==='Activity'">
+    <section>
+      <div class="lite-row">
+        <h4>Activity</h4>
+        <button v-if="ui.events.length" @click="ui.events=[]">Clear</button>
+      </div>
+      <div class="lite-meta" v-if="!ui.events.length">No requests yet</div>
+      <div class="lite-feed">
+        <div v-for="event in activity" :title="event.who" class="lite-row">
+          <span :class="{'lite-warning':event.error}"
+            >{{event.title}}<b v-if="event.count>1"> × {{event.count}}</b></span
+          ><small>{{relative(event.time)}}</small>
+        </div>
+      </div>
+    </section>
+  </div>
 </div>

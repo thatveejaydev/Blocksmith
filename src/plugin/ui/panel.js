@@ -141,9 +141,45 @@ function makePanel() {
     component: {
       name: 'lite-panel',
       data() {
-        return { ui }
+        const saved = localStorage.getItem('lite_tab')
+        return {
+          ui,
+          tab: ['Project', 'Activity'].includes(saved) ? saved : 'Instruct',
+          drawer: '',
+          menu: '',
+          showPast: false,
+        }
       },
       computed: {
+        currentTab() {
+          return !ui.managed && this.tab === 'Instruct' ? 'Project' : this.tab
+        },
+        pendingCount() {
+          return ui.instructions.filter((r) => r.status === 'pending').length
+        },
+        pastCount() {
+          return ui.instructions.filter((r) =>
+            ['completed', 'archived'].includes(r.status),
+          ).length
+        },
+        errors() {
+          return ui.events.filter((e) => e.error).length
+        },
+        activity() {
+          const groups = []
+          for (const event of ui.events) {
+            const last = groups.at(-1)
+            if (
+              last &&
+              last.title === event.title &&
+              last.who === event.who &&
+              last.error === event.error
+            )
+              last.count++
+            else groups.push({ ...event, count: 1 })
+          }
+          return groups
+        },
         instructionGroups() {
           return Object.entries({
             pending: 'Pending',
@@ -154,6 +190,7 @@ function makePanel() {
             archived: 'Archived',
           })
             .map(([status, label]) => ({
+              past: ['completed', 'archived'].includes(status),
               status,
               label,
               items: ui.instructions.filter((r) => r.status === status),
@@ -174,7 +211,36 @@ function makePanel() {
           return ui.sessions.find((c) => c.id === ui.active) || null
         },
       },
+      watch: {
+        'ui.handle'() {
+          this.menu = ''
+          this.showPast = false
+        },
+      },
       methods: {
+        switchTab(tab) {
+          this.drawer = ''
+          this.menu = ''
+          this.tab = tab
+          localStorage.setItem('lite_tab', tab)
+        },
+        toggleDrawer(name) {
+          this.drawer = this.drawer === name ? '' : name
+        },
+        toggleProtection() {
+          const d = current()
+          if (!d || d.handle !== ui.handle) return
+          const previous = ui.selectionLock
+          updateInstructions(d)
+          if (!ui.selectionLabel || previous !== ui.selectionLock) return
+          if (previous && previous !== 'Protected')
+            return this.switchTab('Project')
+          changeProtection(previous ? 'unlock' : 'protect')
+          updateInstructions(d)
+        },
+        addDraft() {
+          if (ui.draft.trim() && ui.selectionLabel) instructionAction('add')
+        },
         instructionAction,
         changeProtection,
         targetLabel,

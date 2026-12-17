@@ -999,3 +999,53 @@ test('manual instruction queue isolates projects, claims batches and never auto-
   env.context = { client: { id: 'A' } }
   assert.throws(() => call('complete', [c], last.claim), /unknown_instruction/)
 })
+
+test('dashboard remembers tabs, groups activity by caller and distinguishes inherited locks', () => {
+  const store = new Map()
+  const parent = { uuid: 'group', name: 'Group' }
+  const env = {
+    roots: [],
+    localStorage: {
+      getItem: (key) => store.get(key),
+      setItem: (key, value) => store.set(key, value),
+    },
+    Group: { multi_selected: [] },
+    Outliner: { selected: [{ uuid: 'part', name: 'Part', parent }] },
+    Blockbench: { addCSS() {} },
+    Panel: class {
+      constructor(name, options) {
+        return options.component
+      }
+    },
+    __PANEL_HTML__: '',
+    __PANEL_CSS__: '',
+  }
+  const [panel, ui, log, update] = vm.runInNewContext(
+    ['instructions', 'protection', 'dashboard', 'ui/panel']
+      .map((file) => fs.readFileSync('src/plugin/' + file + '.js', 'utf8'))
+      .join('\n') + '\n;[makePanel(), ui, logEvent, updateInstructions]',
+    env,
+  )
+  const state = panel.data()
+  assert.equal(panel.computed.currentTab.call(state), 'Project')
+  ui.managed = true
+  assert.equal(panel.computed.currentTab.call(state), 'Instruct')
+  panel.methods.switchTab.call(state, 'Activity')
+  assert.equal(panel.data().tab, 'Activity')
+  log('Render', 'A', true)
+  log('Render', 'A', true)
+  log('Render', 'B', true)
+  log('Render', 'B')
+  assert.equal(panel.computed.errors(), 3)
+  assert.deepEqual(Array.from(panel.computed.activity(), (g) => g.count), [1, 1, 2])
+  ui.protection = [parent]
+  const d = { handle: ui.instructionHandle }
+  update(d)
+  assert.equal(ui.selectionLock, 'Inherited')
+  env.Group.multi_selected = [parent]
+  update(d)
+  assert.equal(ui.selectionLock, 'Protected')
+  env.Outliner.selected.push({ uuid: 'other' })
+  update(d)
+  assert.equal(ui.selectionLock, 'Mixed')
+})
