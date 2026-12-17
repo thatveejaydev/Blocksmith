@@ -1,4 +1,4 @@
-.lite-dashboard {
+.blocksmith-dashboard {
   container-type: inline-size;
   padding: 10px 12px;
   overflow: auto;
@@ -9,22 +9,22 @@
   height: 100%;
   min-height: 0;
 }
-.lite-dashboard section {
+.blocksmith-dashboard section {
   display: flex;
   flex-direction: column;
   gap: 9px;
   padding: 0;
   border: 0;
 }
-.lite-dashboard > section {
+.blocksmith-dashboard > section {
   padding: 12px 0 0;
 }
-.lite-dashboard section + section {
+.blocksmith-dashboard section + section {
   margin-top: 16px;
   padding-top: 14px;
   border-top: 1px solid var(--color-border);
 }
-.lite-dashboard h4 {
+.blocksmith-dashboard h4 {
   font-size: 13px;
   font-weight: 600;
   letter-spacing: normal;
@@ -32,16 +32,16 @@
   color: var(--color-text);
   margin: 0;
 }
-.lite-dashboard details {
+.blocksmith-dashboard details {
   margin: 7px 0;
 }
-.lite-dashboard summary {
+.blocksmith-dashboard summary {
   cursor: pointer;
   color: var(--color-accent);
   padding: 3px 0;
 }
-.lite-dashboard button,
-.lite-zoom button {
+.blocksmith-dashboard button,
+.blocksmith-zoom button {
   padding: 3px 8px;
   min-width: 0;
   height: auto;
@@ -52,24 +52,24 @@
   color: var(--color-text);
   cursor: pointer;
 }
-.lite-dashboard button:hover,
-.lite-dashboard button.on,
-.lite-zoom button:hover {
+.blocksmith-dashboard button:hover,
+.blocksmith-dashboard button.on,
+.blocksmith-zoom button:hover {
   background: var(--color-accent);
   color: var(--color-accent_text);
 }
-.lite-dashboard button:disabled {
+.blocksmith-dashboard button:disabled {
   opacity: 0.45;
 }
-.lite-dashboard input[hidden] {
+.blocksmith-dashboard input[hidden] {
   display: none;
 }
-.lite-dashboard textarea {
+.blocksmith-dashboard textarea {
   resize: vertical;
   min-height: 48px;
 }
-.lite-dashboard textarea,
-.lite-dashboard input:not([hidden]) {
+.blocksmith-dashboard textarea,
+.blocksmith-dashboard input:not([hidden]) {
   display: block;
   width: 100%;
   background: var(--color-back);
@@ -77,78 +77,78 @@
   margin: 4px 0;
   padding: 4px;
 }
-.lite-row,
-.lite-controls {
+.blocksmith-row,
+.blocksmith-controls {
   display: flex;
   align-items: center;
   gap: 5px;
   flex-wrap: wrap;
 }
-.lite-row {
+.blocksmith-row {
   justify-content: space-between;
 }
-.lite-controls {
+.blocksmith-controls {
   margin: 5px 0;
   gap: 7px;
 }
-.lite-dashboard section > .lite-controls {
+.blocksmith-dashboard section > .blocksmith-controls {
   margin: 0;
 }
-.lite-pictures:empty {
+.blocksmith-pictures:empty {
   display: none;
 }
-.lite-controls button {
+.blocksmith-controls button {
   flex: auto;
 }
-.lite-grid {
+.blocksmith-grid {
   display: grid;
   grid-template-columns: auto 1fr;
   gap: 3px 14px;
   margin: 6px 0 12px;
 }
-.lite-grid span,
-.lite-meta,
-.lite-feed small {
+.blocksmith-grid span,
+.blocksmith-meta,
+.blocksmith-feed small {
   color: var(--color-subtle_text);
   font-size: 12px;
 }
-.lite-dashboard .lite-connection button:first-child {
+.blocksmith-dashboard .blocksmith-connection button:first-child {
   display: inline-flex;
   align-items: center;
   gap: 7px;
   line-height: normal;
 }
-.lite-dot {
+.blocksmith-dot {
   flex: none;
   width: 8px;
   height: 8px;
   background: var(--color-subtle_text);
   border-radius: 50%;
 }
-.lite-dot.live {
+.blocksmith-dot.live {
   background: #52c996;
 }
-.lite-tag,
-.lite-dashboard code {
+.blocksmith-tag,
+.blocksmith-dashboard code {
   font-size: 11px;
   background: var(--color-back);
   padding: 2px 6px;
   border-radius: 5px;
 }
-.lite-tag.working {
+.blocksmith-tag.working {
   color: var(--color-accent);
 }
-.lite-warning {
+.blocksmith-warning {
   color: var(--color-warning);
   font-weight: 600;
 }
-.lite-card {
+.blocksmith-card {
   padding: 7px;
   margin: 6px 0;
   background: var(--color-back);
   border-radius: 5px;
 }
-.lite-dashboard img {
+.blocksmith-dashboard img {
   width: 100%;
   height: 123px;
   object-fit: contain;
@@ -156,26 +156,26 @@
   border-radius: 4px;
   cursor: zoom-in;
 }
-.lite-pictures {
+.blocksmith-pictures {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(min(135px, 100%), 1fr));
   gap: 7px;
 }
-.lite-dashboard button.lite-drop {
+.blocksmith-dashboard button.blocksmith-drop {
   width: 100%;
   padding: 9px;
   background: transparent;
   border: 1px dashed var(--color-subtle_text);
 }
-.lite-feed {
+.blocksmith-feed {
   max-height: none;
   overflow: auto;
 }
-.lite-feed .lite-row {
+.blocksmith-feed .blocksmith-row {
   padding: 8px 0;
   border-bottom: 1px solid var(--color-border);
 }
-dialog.lite-zoom {
+dialog.blocksmith-zoom {
   position: fixed;
   inset: 0;
   margin: auto;
@@ -189,21 +189,21 @@ dialog.lite-zoom {
   border: 1px solid var(--color-border);
   overflow: auto;
 }
-.lite-zoom::backdrop {
+.blocksmith-zoom::backdrop {
   background: #0009;
 }
-.lite-zoom > div {
+.blocksmith-zoom > div {
   display: flex;
   gap: 12px;
 }
-.lite-zoom figure {
+.blocksmith-zoom figure {
   flex: 1;
   min-width: 0;
   text-align: center;
   overflow: auto;
   margin: 8px 0;
 }
-.lite-zoom img {
+.blocksmith-zoom img {
   display: block;
   width: 100%;
   max-height: 75vh;
@@ -211,42 +211,42 @@ dialog.lite-zoom {
   cursor: zoom-in;
   image-rendering: pixelated;
 }
-.lite-zoom img.large {
+.blocksmith-zoom img.large {
   width: 200%;
   max-height: none;
   cursor: zoom-out;
 }
 
-.lite-dashboard button.lite-plain,
-.lite-tabs button {
+.blocksmith-dashboard button.blocksmith-plain,
+.blocksmith-tabs button {
   background: transparent;
   padding: 3px 5px;
   box-shadow: none;
   border: 0;
 }
-.lite-dashboard button.lite-plain:hover {
+.blocksmith-dashboard button.blocksmith-plain:hover {
   background: var(--color-button);
   color: var(--color-text);
 }
-.lite-dashboard .material-icons {
+.blocksmith-dashboard .material-icons {
   font-size: 16px;
   vertical-align: middle;
 }
-.lite-dashboard .lite-connection button:first-child,
-.lite-dashboard .lite-project button:first-child,
-.lite-dashboard .lite-sync button:first-child {
+.blocksmith-dashboard .blocksmith-connection button:first-child,
+.blocksmith-dashboard .blocksmith-project button:first-child,
+.blocksmith-dashboard .blocksmith-sync button:first-child {
   padding-left: 0;
 }
-.lite-connection .lite-meta {
+.blocksmith-connection .blocksmith-meta {
   margin-left: auto;
 }
-.lite-project {
+.blocksmith-project {
   margin-top: 8px;
   border-top: 1px solid var(--color-border);
   padding-top: 10px;
   flex-wrap: nowrap;
 }
-.lite-stats {
+.blocksmith-stats {
   display: grid;
   grid-template-columns: repeat(3, 1fr) 1.25fr;
   align-items: center;
@@ -258,35 +258,35 @@ dialog.lite-zoom {
   font-size: 11px;
   color: var(--color-subtle_text);
 }
-.lite-stats strong {
+.blocksmith-stats strong {
   display: block;
   color: var(--color-text);
   font-size: 14px;
   font-variant-numeric: tabular-nums;
 }
-.lite-stats > div + div {
+.blocksmith-stats > div + div {
   border-left: 1px solid var(--color-border);
 }
 @container (max-width: 225px) {
-  .lite-stats {
+  .blocksmith-stats {
     grid-template-columns: 1fr 1fr;
     row-gap: 8px;
   }
-  .lite-stats > div:nth-child(3) {
+  .blocksmith-stats > div:nth-child(3) {
     border-left: none;
   }
 }
-.lite-dashboard .lite-project button[aria-label="Refresh"] {
+.blocksmith-dashboard .blocksmith-project button[aria-label="Refresh"] {
   flex: none;
   white-space: nowrap;
   padding-right: 0;
 }
-.lite-project button:first-child span {
+.blocksmith-project button:first-child span {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.lite-dashboard .lite-project button:first-child {
+.blocksmith-dashboard .blocksmith-project button:first-child {
   display: flex;
   align-items: center;
   gap: 5px;
@@ -295,7 +295,7 @@ dialog.lite-zoom {
   text-align: left;
   white-space: normal;
 }
-.lite-switch {
+.blocksmith-switch {
   display: inline-block;
   width: 25px;
   padding: 3px;
@@ -304,7 +304,7 @@ dialog.lite-zoom {
   margin-right: 6px;
   vertical-align: middle;
 }
-.lite-switch::after {
+.blocksmith-switch::after {
   content: '';
   display: block;
   width: 9px;
@@ -312,20 +312,20 @@ dialog.lite-zoom {
   background: var(--color-text);
   border-radius: 50%;
 }
-[aria-checked='true'] > .lite-switch {
+[aria-checked='true'] > .blocksmith-switch {
   background: var(--color-accent);
 }
-[aria-checked='true'] > .lite-switch::after {
+[aria-checked='true'] > .blocksmith-switch::after {
   margin-left: auto;
   background: var(--color-accent_text);
 }
-.lite-tabs {
+.blocksmith-tabs {
   display: flex;
   flex-wrap: wrap;
   border-bottom: 1px solid var(--color-border);
   margin: 14px 0 16px;
 }
-.lite-tabs button {
+.blocksmith-tabs button {
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -336,61 +336,61 @@ dialog.lite-zoom {
   border-radius: 0;
   text-decoration: none;
 }
-.lite-dashboard .lite-tabs button:hover {
+.blocksmith-dashboard .blocksmith-tabs button:hover {
   color: var(--color-text);
   background: var(--color-button);
   text-decoration: none;
 }
-.lite-tabs .lite-tag {
+.blocksmith-tabs .blocksmith-tag {
   padding: 1px 4px;
   line-height: 1.3;
 }
-.lite-dashboard .lite-tabs button[aria-pressed='true'] {
+.blocksmith-dashboard .blocksmith-tabs button[aria-pressed='true'] {
   color: var(--color-accent);
   box-shadow: inset 0 -2px currentColor;
   background: transparent;
 }
-.lite-target {
+.blocksmith-target {
   flex: 1;
   color: var(--color-accent);
 }
-.lite-dashboard textarea {
+.blocksmith-dashboard textarea {
   padding: 8px;
   margin: 10px 0;
   border: 1px solid var(--color-border);
   border-radius: 5px;
 }
-.lite-dashboard button:focus-visible,
-.lite-dashboard textarea:focus {
+.blocksmith-dashboard button:focus-visible,
+.blocksmith-dashboard textarea:focus {
   outline: 1px solid var(--color-accent);
 }
-.lite-dashboard button.lite-copy {
+.blocksmith-dashboard button.blocksmith-copy {
   width: 100%;
   padding: 8px;
   margin: 4px 0;
   font-weight: 600;
 }
-.lite-center {
+.blocksmith-center {
   text-align: center;
 }
-.lite-dashboard .lite-empty {
+.blocksmith-dashboard .blocksmith-empty {
   margin: 16px 0 0;
   padding: 14px 0 0;
   text-align: center;
   border-top: 1px solid var(--color-border);
 }
-.lite-queue {
+.blocksmith-queue {
   display: flex;
   flex-direction: column;
   gap: 14px;
   margin-top: 16px;
 }
-.lite-dashboard button.lite-history {
+.blocksmith-dashboard button.blocksmith-history {
   order: 1;
   text-align: left;
   border-top: 1px solid var(--color-border);
   padding-top: 10px;
 }
-.lite-past {
+.blocksmith-past {
   order: 2;
 }

@@ -9,7 +9,7 @@ import { fileRequest } from '../src/server/files.js'
 import { client } from './client.js'
 import { WebSocket } from 'ws'
 import { once } from 'node:events'
-const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'lite-unit-'))
+const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'blocksmith-unit-'))
 const root = path.join(tmp, 'allowed')
 fs.mkdirSync(root)
 const file = path.join(root, 'file.bbmodel')
@@ -85,10 +85,10 @@ test('content identity and publication protection', async () => {
   await assert.rejects(io('accept', file, 'wrong'), {
     code: 'incomplete_write',
   })
-  fs.writeFileSync(file + '.lite.json', '{}')
+  fs.writeFileSync(file + '.blocksmith.json', '{}')
   await assert.rejects(io('stable', file), { code: 'incomplete_write' })
   fs.writeFileSync(
-    file + '.lite.json',
+    file + '.blocksmith.json',
     JSON.stringify({ 'file.bbmodel': a.digest }),
   )
   assert.equal((await io('stable', file)).deps.length, 2)
@@ -121,7 +121,9 @@ test('real stdio discovery, offline status, invalid calls and unauthenticated pe
   t.diagnostic(bytes + ' bytes')
   assert.ok(bytes < 12288)
   const status = await c.callTool({ name: 'bb_status', arguments: {} })
-  assert.equal(JSON.parse(status.content[0].text).connected, false)
+  const statusData = JSON.parse(status.content[0].text)
+  assert.equal(statusData.connected, false)
+  assert.equal(statusData.version, '0.0.1')
   const missingProject = await c.callTool({ name: 'bb_refresh', arguments: {} })
   assert.ok(missingProject.isError)
   const missingErr = JSON.parse(missingProject.content[0].text).error
@@ -167,14 +169,14 @@ test('specific validation errors in files.js', async () => {
 
   const badManifestModel = path.join(errRoot, 'man.bbmodel')
   fs.writeFileSync(badManifestModel, JSON.stringify(model))
-  fs.writeFileSync(badManifestModel + '.lite.json', '{bad')
+  fs.writeFileSync(badManifestModel + '.blocksmith.json', '{bad')
   await assert.rejects(runIo('stable', badManifestModel), (e) => {
     assert.equal(e.code, 'invalid_json')
-    assert.match(e.message, /man\.bbmodel\.lite\.json/)
+    assert.match(e.message, /man\.bbmodel\.blocksmith\.json/)
     return true
   })
   fs.writeFileSync(
-    badManifestModel + '.lite.json',
+    badManifestModel + '.blocksmith.json',
     JSON.stringify({ 'man.bbmodel': '0'.repeat(64) }),
   )
   await assert.rejects(runIo('stable', badManifestModel), (e) => {

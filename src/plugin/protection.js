@@ -1,4 +1,4 @@
-const protectionKey = (source) => 'lite_protection_' + hash(keyOf(source))
+const protectionKey = (source) => 'blocksmith_protection_' + hash(keyOf(source))
 function loadProtection(source) {
   return JSON.parse(localStorage.getItem(protectionKey(source)) || '[]')
 }
@@ -100,7 +100,7 @@ function installProtectionActions() {
     ['protect', 'Protect selection from AI', 'lock'],
     ['unlock', 'Unlock selection for AI', 'lock_open'],
   ]) {
-    const item = new Action('lite_' + action, {
+    const item = new Action('blocksmith_' + action, {
       name,
       icon,
       condition: () => !!current() && !context && selectedTargets().length > 0,

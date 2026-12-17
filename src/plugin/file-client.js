@@ -1,17 +1,17 @@
 const fs = require('fs'),
   path = require('path'),
-  cryptoLite = require('crypto')
-const home = path.join(require('os').homedir(), '.blocksmith-lite')
+  nodeCrypto = require('crypto')
+const home = path.join(require('os').homedir(), '.blocksmith')
 const cache = path.join(home, 'history')
 const keyOf = (p) => (path.sep === '\\' ? p.toLowerCase() : p)
 const hash = (data) =>
-  cryptoLite.createHash('sha256').update(data).digest('hex')
-const id = () => cryptoLite.randomUUID()
+  nodeCrypto.createHash('sha256').update(data).digest('hex')
+const id = () => nodeCrypto.randomUUID()
 const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 function fail(code, message = code) {
   throw Object.assign(Error(message), { code })
 }
-let roots = JSON.parse(localStorage.getItem('lite_roots') || '[]')
+let roots = JSON.parse(localStorage.getItem('blocksmith_roots') || '[]')
 function local(p) {
   if (!path.isAbsolute(p) || /^[\\/]{2}/.test(p) || p.slice(2).includes(':'))
     fail('blocked_path', 'Absolute local paths only')

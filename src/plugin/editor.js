@@ -427,11 +427,11 @@ async function dispatch(name, a) {
   if (name === 'bb_status') {
     const folders = await io('workspaces').catch((e) => {
       if (e.code !== 'invalid_operation') throw e
-      // A 0.2.0 host can remain alive until the last client exits.
+      // An older host can remain alive until the last client exits.
       return {
         workspace: null,
         allowedFolders: [...roots],
-        workspaceIssue: 'Restart Lite server to verify folders',
+        workspaceIssue: 'Restart Blocksmith server to verify folders',
       }
     })
     const active = current()
@@ -441,7 +441,7 @@ async function dispatch(name, a) {
     const refCount = (refs.get(refScope) || []).length
     return {
       connected: true,
-      version: '0.2.1',
+      version: '0.0.1',
       blockbench: Blockbench.version,
       ...folders,
       active: active?.handle,
@@ -468,7 +468,7 @@ async function dispatch(name, a) {
     )
       fail(
         'unmanaged_tab',
-        'Close the existing tab before opening through Lite',
+        'Close the existing tab before opening through Blocksmith',
       )
     if (d && !d.tab.select()) fail('busy')
     return sync(d, a, p)

@@ -19,6 +19,6 @@ const code = [
   )
 fs.mkdirSync('dist', { recursive: true })
 fs.writeFileSync(
-  'dist/blocksmith_lite.js',
-  "// Blocksmith Lite, MIT\n(()=>{\n'use strict';\n" + code + '\n})();\n',
+  'dist/blocksmith.js',
+  "// Blocksmith, MIT\n(()=>{\n'use strict';\n" + code + '\n})();\n',
 )

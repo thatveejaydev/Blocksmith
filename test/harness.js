@@ -4,7 +4,7 @@ import os from 'node:os'
 import path from 'node:path'
 import WebSocket from 'ws'
 export const wait = (ms) => new Promise((r) => setTimeout(r, ms))
-export const root = fs.mkdtempSync(path.join(os.tmpdir(), 'lite-'))
+export const root = fs.mkdtempSync(path.join(os.tmpdir(), 'blocksmith-'))
 export async function launch() {
   const profile = path.join(root, 'profile')
   const proc = spawn(
@@ -57,10 +57,10 @@ export async function launch() {
         }),
       )
     })
-  // Capture only the Lite panel in this disposable profile for layout checks.
+  // Capture only the Blocksmith panel in this disposable profile for layout checks.
   run.capturePanel = async () => {
     const clip = await run(
-      "(()=>{const r=document.querySelector('.lite-dashboard').getBoundingClientRect();return {x:r.x,y:r.y,width:r.width,height:r.height,scale:1}})()",
+      "(()=>{const r=document.querySelector('.blocksmith-dashboard').getBoundingClientRect();return {x:r.x,y:r.y,width:r.width,height:r.height,scale:1}})()",
     )
     if (!clip.width || !clip.height) throw Error('Panel not visible')
     const n = ++id

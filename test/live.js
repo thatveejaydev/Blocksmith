@@ -17,14 +17,14 @@ async function call(name, args = {}, error) {
     images: out.content.slice(1).map((i) => Buffer.from(i.data, 'base64')),
   }
 }
-const plugin = path.resolve('dist/blocksmith_lite.js')
+const plugin = path.resolve('dist/blocksmith.js')
 console.log(
   root,
   await run(`(async()=>{
- localStorage.setItem('lite_roots',JSON.stringify([${JSON.stringify(root)}]))
- localStorage.setItem('lite_port','${port}')
+ localStorage.setItem('blocksmith_roots',JSON.stringify([${JSON.stringify(root)}]))
+ localStorage.setItem('blocksmith_port','${port}')
  await new Plugin().loadFromFile({path:${JSON.stringify(plugin)}},false)
- return [Blockbench.version,!!Interface.Panels.blocksmith_lite]
+ return [Blockbench.version,!!Interface.Panels.blocksmith]
 })()`),
 )
 for (let i = 0; i < 20; i++) {
@@ -32,7 +32,7 @@ for (let i = 0; i < 20; i++) {
   await wait(250)
 }
 assert.ok((await call('status')).connected)
-const panel = 'Interface.Panels.blocksmith_lite.inside_vue'
+const panel = 'Interface.Panels.blocksmith.inside_vue'
 const file = path.join(root, '車 test.bbmodel')
 const original = await call('status')
 assert.equal(original.workspace, fs.realpathSync(root))
@@ -252,7 +252,7 @@ console.log('host failover passed')
 
 assert.ok(
   await run(
-    "document.querySelector('.lite-dashboard').innerText.includes('test-model')",
+    "document.querySelector('.blocksmith-dashboard').innerText.includes('test-model')",
   ),
 )
 const attach = async (names) =>
@@ -276,7 +276,7 @@ assert.equal(
 await run(`${panel}.removePicture(${panel}.ui.pictures[0])`)
 assert.equal(await run(panel + '.ui.pictures.length'), 1)
 console.log('reference controls passed')
-if (process.env.LITE_CAPTURE) await run.capturePanel()
+if (process.env.BLOCKSMITH_CAPTURE) await run.capturePanel()
 await run(panel + ".action('snapshot')")
 assert.equal(await run(panel + '.ui.history[0].category'), 'snapshot')
 assert.ok(
@@ -289,10 +289,10 @@ await run(
   `${panel}.compare(${panel}.ui.history[0]);${panel}.compare(${panel}.ui.history[1]);true`,
 )
 assert.equal(
-  await run("document.querySelectorAll('dialog.lite-zoom img').length"),
+  await run("document.querySelectorAll('dialog.blocksmith-zoom img').length"),
   2,
 )
-await run("document.querySelector('dialog.lite-zoom button').click();true")
+await run("document.querySelector('dialog.blocksmith-zoom button').click();true")
 console.log('snapshots and comparison passed')
 await run(panel + ".action('history')")
 await wait(200)
@@ -357,7 +357,7 @@ for (const source of process.argv.slice(2)) {
   const real = await call('open', { path: p })
   const img = await shotFor(real.project)
   fs.writeFileSync(p + '.png', img)
-  if (process.env.LITE_CAPTURE) {
+  if (process.env.BLOCKSMITH_CAPTURE) {
     await wait(600)
     await run.capturePanel()
   }

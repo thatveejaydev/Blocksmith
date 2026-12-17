@@ -5,7 +5,7 @@ export async function client(port, model) {
     { name: 'test', version: '1' },
     {
       capabilities: model
-        ? { experimental: { 'blocksmith-lite': { model } } }
+        ? { experimental: { blocksmith: { model } } }
         : {},
     },
   )
@@ -13,7 +13,7 @@ export async function client(port, model) {
     new StdioClientTransport({
       command: process.execPath,
       args: ['src/server/index.js'],
-      env: { ...process.env, LITE_PORT: String(port) },
+      env: { ...process.env, BLOCKSMITH_PORT: String(port) },
       stderr: 'inherit',
     }),
   )

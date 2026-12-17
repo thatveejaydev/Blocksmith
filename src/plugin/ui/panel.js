@@ -38,7 +38,7 @@ async function action(which, index) {
   if (which === 'connection') {
     if (enabled) stop()
     else {
-      localStorage.setItem('lite_port', String(ui.port))
+      localStorage.setItem('blocksmith_port', String(ui.port))
       enabled = true
       connect()
     }
@@ -46,19 +46,19 @@ async function action(which, index) {
   }
   if (which === 'folder') {
     const f = Blockbench.pickDirectory({
-      title: 'Allow Lite to read and export here',
+      title: 'Allow Blocksmith to read and export here',
     })
     if (f) {
       roots = [...new Set([...roots, local(f)])]
       ui.roots = [...roots]
-      localStorage.setItem('lite_roots', JSON.stringify(roots))
+      localStorage.setItem('blocksmith_roots', JSON.stringify(roots))
     }
     return
   }
   if (which === 'remove') {
     roots.splice(index, 1)
     ui.roots = [...roots]
-    localStorage.setItem('lite_roots', JSON.stringify(roots))
+    localStorage.setItem('blocksmith_roots', JSON.stringify(roots))
     return
   }
   if (!d) return
@@ -132,16 +132,16 @@ async function action(which, index) {
 
 function makePanel() {
   styles = Blockbench.addCSS(__PANEL_CSS__)
-  return new Panel('blocksmith_lite', {
-    name: 'Blocksmith Lite',
+  return new Panel('blocksmith', {
+    name: 'Blocksmith',
     icon: 'sync',
     resizable: true,
     growable: true,
     default_position: { slot: 'right_bar', height: 525 },
     component: {
-      name: 'lite-panel',
+      name: 'blocksmith-panel',
       data() {
-        const saved = localStorage.getItem('lite_tab')
+        const saved = localStorage.getItem('blocksmith_tab')
         return {
           ui,
           tab: ['Project', 'Activity'].includes(saved) ? saved : 'Instruct',
@@ -222,7 +222,7 @@ function makePanel() {
           this.drawer = ''
           this.menu = ''
           this.tab = tab
-          localStorage.setItem('lite_tab', tab)
+          localStorage.setItem('blocksmith_tab', tab)
         },
         toggleDrawer(name) {
           this.drawer = this.drawer === name ? '' : name

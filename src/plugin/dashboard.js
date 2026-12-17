@@ -10,7 +10,7 @@ const ui = {
   selectionLock: '',
   copiedUntil: 0,
   instructionError: '',
-  port: Number(localStorage.getItem('lite_port') || 9394),
+  port: Number(localStorage.getItem('blocksmith_port') || 9394),
   status: 'Waiting',
   enabled: true,
   online: false,
@@ -263,7 +263,7 @@ function hideViewer() {
 function showPictures(images) {
   hideViewer()
   const dialog = (viewer = document.createElement('dialog'))
-  dialog.className = 'lite-zoom'
+  dialog.className = 'blocksmith-zoom'
   const close = document.createElement('button')
   close.textContent = 'Close'
   close.onclick = hideViewer

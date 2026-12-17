@@ -7,7 +7,7 @@ node_modules/
 .env
 .env.*
 !.env.example
-.blocksmith-lite/
+.blocksmith/
 
 # Logs, test coverage and temporary files
 *.log
@@ -20,7 +20,7 @@ coverage/
 *.tgz
 *.zip
 /dist/*
-!/dist/blocksmith_lite.js
+!/dist/blocksmith.js
 
 # Editor and operating system metadata
 .idea/

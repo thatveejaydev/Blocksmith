@@ -1,6 +1,6 @@
 // Session secrets live only until disconnect. Old claims require artist review.
 const instructionOwners = new Map()
-const instructionKey = (d) => 'lite_instructions_' + hash(keyOf(d.source))
+const instructionKey = (d) => 'blocksmith_instructions_' + hash(keyOf(d.source))
 function readInstructions(d) {
   const rows = JSON.parse(localStorage.getItem(instructionKey(d)) || '[]')
   for (const row of rows) {

@@ -12,9 +12,9 @@ import { randomUUID, createHmac, randomBytes } from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
 import os from 'node:os'
-const port = Number(process.env.LITE_PORT || 9394),
+const port = Number(process.env.BLOCKSMITH_PORT || 9394),
   host = '127.0.0.1'
-const home = path.join(os.homedir(), '.blocksmith-lite')
+const home = path.join(os.homedir(), '.blocksmith')
 fs.mkdirSync(home, { recursive: true, mode: 0o700 })
 const file = path.join(home, 'key')
 try {
@@ -26,7 +26,7 @@ try {
   if (e.code !== 'EEXIST') throw e
 }
 const key = fs.readFileSync(file, 'utf8')
-if (!/^[a-f0-9]{64}$/.test(key)) throw Error('Invalid Lite pairing file')
+if (!/^[a-f0-9]{64}$/.test(key)) throw Error('Invalid Blocksmith pairing file')
 const sign = (s) => createHmac('sha256', key).update(s).digest('hex')
 const error = (code, message = code) => ({
   error: { code, message, retry: ['disconnected', 'busy'].includes(code) },
@@ -76,10 +76,10 @@ function updateIdentity(model) {
       label(model) ||
       own?.model ||
       label(
-        server.getClientCapabilities()?.experimental?.['blocksmith-lite']
+        server.getClientCapabilities()?.experimental?.['blocksmith']
           ?.model,
       ),
-    alias: label(process.env.LITE_MODEL_LABEL),
+    alias: label(process.env.BLOCKSMITH_MODEL_LABEL),
   }
   if (JSON.stringify(next) !== JSON.stringify(own)) {
     own = next
@@ -94,7 +94,7 @@ function route(req, done, signal) {
   if (!dest)
     return done(
       req.name === 'bb_status'
-        ? { connected: false, version: '0.2.1', reason }
+        ? { connected: false, version: '0.0.1', reason }
         : error(reason),
     )
   const id = randomUUID(),
@@ -268,7 +268,7 @@ function elect() {
   })
 }
 const server = new Server(
-  { name: 'blocksmith-lite', version: '0.2.1' },
+  { name: 'blocksmith', version: '0.0.1' },
   {
     capabilities: { tools: {} },
     instructions:
@@ -296,7 +296,7 @@ server.setRequestHandler(
         ],
       }
     }
-    updateIdentity(_meta?.['blocksmith-lite/model'])
+    updateIdentity(_meta?.['blocksmith/model'])
     const result = await new Promise((done) =>
       route({ name, args: input, client: own }, done, extra.signal),
     )

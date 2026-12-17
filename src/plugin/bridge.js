@@ -30,7 +30,7 @@ function connect() {
     return
   }
   const sign = (s) =>
-    cryptoLite.createHmac('sha256', key).update(s).digest('hex')
+    nodeCrypto.createHmac('sha256', key).update(s).digest('hex')
   const s = (socket = new WebSocket('ws://127.0.0.1:' + ui.port))
   let verified = false
   s.onclose = () => {
@@ -73,7 +73,7 @@ function connect() {
         online = true
         ui.error = m.dashboard
           ? ''
-          : 'Restart the Lite MCP server for client details'
+          : 'Restart the Blocksmith MCP server for client details'
         return
       }
       if (m.sessions) return updateSessions(m.sessions)
@@ -137,12 +137,12 @@ function stop() {
   for (const j of jobs.values()) j.cancelled = true
   for (const d of docs.values()) d.watch = false
 }
-Plugin.register('blocksmith_lite', {
-  title: 'Blocksmith Lite',
+Plugin.register('blocksmith', {
+  title: 'Blocksmith',
   author: 'Blocksmith',
   description: 'Local project synchronization, rendering and export.',
   icon: 'sync',
-  version: '0.2.1',
+  version: '0.0.1',
   min_version: '5.2.4',
   variant: 'desktop',
   onload() {

@@ -1,6 +1,6 @@
 {
-  "name": "blocksmith-lite",
-  "version": "0.2.1",
+  "name": "blocksmith",
+  "version": "0.0.1",
   "description": "Local Blockbench project bridge",
   "main": "src/server/index.js",
   "scripts": {
@@ -18,7 +18,7 @@
     "zod": "^4.6.7"
   },
   "bin": {
-    "blocksmith-lite": "src/server/index.js"
+    "blocksmith": "src/server/index.js"
   },
   "engines": {
     "node": ">=22"
@@ -28,7 +28,7 @@
     "prettier": "^3.10.3"
   },
   "files": [
-    "dist/blocksmith_lite.js",
+    "dist/blocksmith.js",
     "src",
     "scripts",
     "test",

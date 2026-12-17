@@ -1,13 +1,13 @@
 import fs from 'node:fs'
 import path from 'node:path'
-import cryptoLite from 'node:crypto'
+import nodeCrypto from 'node:crypto'
 import os from 'node:os'
-const home = path.join(os.homedir(), '.blocksmith-lite')
+const home = path.join(os.homedir(), '.blocksmith')
 const cache = path.join(home, 'history')
 const keyOf = (p) => (path.sep === '\\' ? p.toLowerCase() : p)
 const hash = (data) =>
-  cryptoLite.createHash('sha256').update(data).digest('hex')
-const id = () => cryptoLite.randomUUID()
+  nodeCrypto.createHash('sha256').update(data).digest('hex')
+const id = () => nodeCrypto.randomUUID()
 const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 function fail(code, message = code) {
   throw Object.assign(Error(message), { code })
@@ -204,7 +204,7 @@ function candidate(source) {
   })
   const deps = clean(model, p, hashes),
     data = JSON.stringify(model)
-  const manifest = p + '.lite.json'
+  const manifest = p + '.blocksmith.json'
   if (fs.existsSync(manifest)) {
     const expected = parseJson(read(checked(manifest), 1024 * 1024), manifest)
     if (!expected || typeof expected !== 'object' || Array.isArray(expected))
