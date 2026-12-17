@@ -5,7 +5,7 @@ import path from 'node:path'
 import os from 'node:os'
 import vm from 'node:vm'
 import crypto from 'node:crypto'
-import { fileRequest } from '../files.js'
+import { fileRequest } from '../src/server/files.js'
 import { client } from './client.js'
 import { WebSocket } from 'ws'
 import { once } from 'node:events'
@@ -574,9 +574,9 @@ function makePluginEnv() {
   }
   env.ModelProject.all = [env.Project]
   const src =
-    fs.readFileSync('plugin/editor.js', 'utf8') +
+    fs.readFileSync('src/plugin/editor.js', 'utf8') +
     '\n' +
-    fs.readFileSync('plugin/render.js', 'utf8') +
+    fs.readFileSync('src/plugin/render.js', 'utf8') +
     '\n;globalThis.__exports = { unique, geometryBounds, render, inspect, diagnostics, dispatch, docs };'
   vm.runInNewContext(src, env)
   return env

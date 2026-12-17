@@ -1,3 +1,30 @@
-node_modules/\n*.tgz\n*.zip\n
-
+# Dependencies and local caches
 node_modules/
+.npm/
+.cache/
+
+# Local configuration and pairing data
+.env
+.env.*
+!.env.example
+.blocksmith-lite/
+
+# Logs, test coverage and temporary files
+*.log
+coverage/
+.nyc_output/
+*.tmp
+*.swp
+
+# Local archives and extra build outputs
+*.tgz
+*.zip
+/dist/*
+!/dist/blocksmith_lite.js
+
+# Editor and operating system metadata
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+Desktop.ini

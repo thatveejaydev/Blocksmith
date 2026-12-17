@@ -2,10 +2,10 @@
   "name": "blocksmith-lite",
   "version": "0.2.1",
   "description": "Local Blockbench project bridge",
-  "main": "server.js",
+  "main": "src/server/index.js",
   "scripts": {
-    "build": "node build.js",
-    "start": "node server.js",
+    "build": "node scripts/build.js",
+    "start": "node src/server/index.js",
     "test": "node --test test/unit.js",
     "test:live": "node test/live.js",
     "test:stress": "node test/stress.js"
@@ -18,7 +18,7 @@
     "zod": "^4.6.7"
   },
   "bin": {
-    "blocksmith-lite": "server.js"
+    "blocksmith-lite": "src/server/index.js"
   },
   "engines": {
     "node": ">=22"
@@ -29,14 +29,10 @@
   },
   "files": [
     "dist/blocksmith_lite.js",
-    "plugin",
-    "build.js",
-    "tools.js",
-    "files.js",
-    "server.js",
+    "src",
+    "scripts",
     "test",
     "README.md",
-    "VERIFICATION.md",
     "LICENSE"
   ]
 }

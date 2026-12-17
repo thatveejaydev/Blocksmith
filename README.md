@@ -5,7 +5,7 @@ Standalone local MCP server and desktop plugin for Blockbench. The artist or ass
 ## Install on Windows
 
 1. Keep the folder in a fixed location. Use Node.js 22 or newer. Run `npm ci` in this folder for a fresh install. The ZIP includes the built plugin. Run `npm run build` after changing plugin sources.
-2. Add a separate stdio MCP server named `blocksmith-lite`. Use `node` and one argument, the absolute path to server.js. Adjust the path below if the folder moved. Start the client so the server creates its per-user pairing key.
+2. Add a separate stdio MCP server named `blocksmith-lite`. Use `node` and one argument, the absolute path to src/server/index.js. Adjust the path below if the folder moved. Start the client so the server creates its per-user pairing key.
 3. In desktop Blockbench, open Plugins, choose Load Plugin from File and select `dist/blocksmith_lite.js`. Use the **Blocksmith Lite** panel to allow the folder containing your projects and outputs. Access starts with no allowed folders. Only allow trusted local folders.
 4. Check `bb_status` for a connection. Open a .bbmodel through Lite. Existing unrelated tabs are left alone. To use an already open unmanaged file, save your work and close that tab first. For a clean AI comparison, leave the original Blocksmith server disabled in that client.
 
@@ -14,13 +14,21 @@ Standalone local MCP server and desktop plugin for Blockbench. The artist or ass
   "mcpServers": {
     "blocksmith-lite": {
       "command": "node",
-      "args": ["C:/Users/omiso/Desktop/blocksmith-lite/server.js"]
+      "args": ["C:/Users/omiso/Desktop/blocksmith-lite/src/server/index.js"]
     }
   }
 }
 ```
 
 The default loopback port is 9394. To change it, set LITE_PORT in the client environment, disconnect in the panel, enter the same port and reconnect. A second client shares the host. Pairing uses a challenge signed with a key under %USERPROFILE%/.blocksmith-lite. Keep that directory private. Anyone running as your user can potentially access that key. Never put it in an MCP prompt or project. The editor and assistant are trusted local applications.
+
+## Project layout
+
+- `src/server/index.js` starts the MCP server. Keep this path in client configurations.
+- `src/server/` contains the MCP transport, tool schemas and file service.
+- `src/plugin/` contains the Blockbench integration, with panel assets in `ui/`.
+- `scripts/build.js` assembles the plugin. Run `npm run build` to regenerate `dist/blocksmith_lite.js`.
+- `test/` contains the unit, live and stress tests. Run `npm test` for the unit suite.
 
 ## Workspace discovery
 

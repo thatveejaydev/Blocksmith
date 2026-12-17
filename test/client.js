@@ -12,7 +12,7 @@ export async function client(port, model) {
   await c.connect(
     new StdioClientTransport({
       command: process.execPath,
-      args: ['server.js'],
+      args: ['src/server/index.js'],
       env: { ...process.env, LITE_PORT: String(port) },
       stderr: 'inherit',
     }),
