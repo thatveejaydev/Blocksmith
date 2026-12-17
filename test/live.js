@@ -187,7 +187,7 @@ await call(
   'protected_source',
 )
 fs.writeFileSync(file, '{')
-await call('refresh', { project }, 'incomplete_write')
+await call('refresh', { project }, 'invalid_json')
 write(15, true)
 const linked = await call('refresh', { project, watch: true })
 assert.equal(linked.status, 'applied')

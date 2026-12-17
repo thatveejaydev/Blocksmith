@@ -9,6 +9,7 @@ const vec = z.array(z.number()).length(3)
 const view = z.enum([
   'current',
   'iso',
+  'iso_back',
   'north',
   'south',
   'east',
@@ -31,7 +32,7 @@ export const tools = {
     { project: str, revision, watch },
   ],
   bb_inspect: [
-    'Read project data. For references, target an image ID or unique label.',
+    'Read project data or diagnostics. Use pixels with reference or a targeted texture.',
     {
       project,
       revision,
@@ -45,6 +46,7 @@ export const tools = {
           'textures',
           'animations',
           'reference',
+          'diagnostics',
         ])
         .optional(),
       target,
@@ -103,6 +105,6 @@ export const definitions = Object.entries(tools).map(
   }),
 )
 export function validate(name, args) {
-  if (!Object.hasOwn(tools, name)) throw Error('Unknown tool')
+  if (!Object.hasOwn(tools, name)) throw Error(`Unknown tool: ${name}`)
   return z.strictObject(tools[name][1]).parse(args)
 }

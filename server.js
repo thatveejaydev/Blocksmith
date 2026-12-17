@@ -31,6 +31,18 @@ const sign = (s) => createHmac('sha256', key).update(s).digest('hex')
 const error = (code, message = code) => ({
   error: { code, message, retry: ['disconnected', 'busy'].includes(code) },
 })
+function formatValidationError(err) {
+  if (Array.isArray(err?.issues) && err.issues.length) {
+    const summary = err.issues
+      .slice(0, 3)
+      .map((i) => (i.path?.length ? i.path.join('.') + ': ' : '') + i.message)
+      .join('; ')
+    return err.issues.length > 3
+      ? `${summary} (+${err.issues.length - 3} more)`
+      : summary
+  }
+  return err?.message || 'invalid_arguments'
+}
 let listener,
   peer,
   editor,
@@ -177,10 +189,20 @@ function hostConnection(s, req) {
         return
       }
       if (m.cancel) return jobs.get(m.cancel)?.abort()
+      let args
+      try {
+        args = validate(m.name, m.args)
+      } catch (err) {
+        send(s, {
+          id: m.id,
+          result: error('invalid_arguments', formatValidationError(err)),
+        })
+        return
+      }
       const c = new AbortController()
       jobs.set(m.id, c)
       route(
-        { name: m.name, args: validate(m.name, m.args), client: peers.get(s) },
+        { name: m.name, args, client: peers.get(s) },
         (result) => {
           jobs.delete(m.id)
           send(s, { id: m.id, result })
@@ -258,16 +280,26 @@ server.setRequestHandler(ListToolsRequestSchema, () => ({ tools: definitions }))
 server.setRequestHandler(
   CallToolRequestSchema,
   async ({ params: { name, arguments: args, _meta } }, extra) => {
-    let result
+    let input
     try {
-      const input = validate(name, args || {})
-      updateIdentity(_meta?.['blocksmith-lite/model'])
-      result = await new Promise((done) =>
-        route({ name, args: input, client: own }, done, extra.signal),
-      )
-    } catch {
-      result = error('invalid_arguments')
+      input = validate(name, args || {})
+    } catch (err) {
+      return {
+        isError: true,
+        content: [
+          {
+            type: 'text',
+            text: JSON.stringify(
+              error('invalid_arguments', formatValidationError(err)),
+            ),
+          },
+        ],
+      }
     }
+    updateIdentity(_meta?.['blocksmith-lite/model'])
+    const result = await new Promise((done) =>
+      route({ name, args: input, client: own }, done, extra.signal),
+    )
     const { images = [], ...data } = result
     return {
       isError: !!data.error,

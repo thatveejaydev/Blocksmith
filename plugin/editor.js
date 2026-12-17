@@ -19,11 +19,49 @@ function match(m, list) {
   const found = list.filter((n) => JSON.stringify(lineage(n)) === m.path)
   if (found.length === 1) return found[0]
 }
+function describeCandidate(n) {
+  const path =
+    n.parent && typeof n.parent === 'object'
+      ? lineage(n)
+          .map(([, part]) => part)
+          .join('/')
+      : n.name
+  return `${n.uuid}${path ? ` (${path})` : ''}`
+}
 function unique(name, list) {
   const a = list.filter((n) => n.uuid === name || n.name === name)
-  if (a.length !== 1)
-    fail(a.length ? 'ambiguous_target' : 'unknown_target', name)
-  return a[0]
+  if (a.length === 1) return a[0]
+  if (!a.length) fail('unknown_target', `Unknown target: ${name}`)
+  const sample = a.slice(0, 3).map(describeCandidate).join(', ')
+  const more = a.length > 3 ? ` (+${a.length - 3} more)` : ''
+  fail(
+    'ambiguous_target',
+    `Ambiguous target "${name}" matched ${a.length} items: ${sample}${more}`,
+  )
+}
+function eachGeometryCorner(mesh, fn) {
+  if (!mesh?.geometry) return false
+  mesh.geometry.computeBoundingBox()
+  const b = mesh.geometry.boundingBox
+  if (!b || b.isEmpty()) return false
+  const v = new THREE.Vector3()
+  for (const x of [b.min.x, b.max.x])
+    for (const y of [b.min.y, b.max.y])
+      for (const z of [b.min.z, b.max.z])
+        fn(v.set(x, y, z).applyMatrix4(mesh.matrixWorld))
+  return true
+}
+function geometryBounds(n) {
+  const list = Group.all.includes(n)
+    ? Outliner.elements.filter((e) => e.isChildOf?.(n))
+    : [n]
+  const box = new THREE.Box3()
+  for (const e of list) {
+    if (!e.mesh) continue
+    e.mesh.updateWorldMatrix(true, false)
+    eachGeometryCorner(e.mesh, (p) => box.expandByPoint(p))
+  }
+  return box.isEmpty() ? null : [box.min.toArray(), box.max.toArray()]
 }
 function capture() {
   const v = Preview.selected
@@ -195,20 +233,25 @@ async function stage(data, source, copy = false, assertReady = () => {}) {
     const elements = new Map(Outliner.elements.map((n) => [n.uuid, n]))
     for (const e of m.elements) {
       const n = elements.get(e.uuid)
-      if (
-        !n ||
-        ['origin', 'from', 'to', 'rotation'].some(
-          (k) => e[k] && JSON.stringify(n[k]) !== JSON.stringify(e[k]),
-        )
-      )
-        fail('geometry_mismatch', e.name)
+      if (!n)
+        fail('geometry_mismatch', `Missing element "${e.name}" (${e.uuid})`)
+      for (const k of ['origin', 'from', 'to', 'rotation']) {
+        if (e[k] && JSON.stringify(n[k]) !== JSON.stringify(e[k]))
+          fail(
+            'geometry_mismatch',
+            `Element "${e.name}" (${e.uuid}) ${k}: expected ${JSON.stringify(e[k])}, got ${JSON.stringify(n[k])}`,
+          )
+      }
       if (e.type !== 'mesh' && !n.box_uv)
         for (const [side, f] of Object.entries(e.faces || {})) {
           if (
             f.uv &&
             JSON.stringify(n.faces[side]?.uv) !== JSON.stringify(f.uv)
           )
-            fail('uv_mismatch', e.name)
+            fail(
+              'uv_mismatch',
+              `Element "${e.name}" (${e.uuid}) face "${side}" uv: expected ${JSON.stringify(f.uv)}, got ${JSON.stringify(n.faces[side]?.uv)}`,
+            )
         }
     }
     for (const clip of m.animations || []) {
@@ -368,13 +411,18 @@ async function dispatch(name, a) {
         workspaceIssue: 'Restart Lite server to verify folders',
       }
     })
-    if (current()) audit(current())
+    const active = current()
+    if (active) audit(active)
+    const refScope =
+      active && refs.has(active.handle) ? active.handle : 'session'
+    const refCount = (refs.get(refScope) || []).length
     return {
       connected: true,
       version: '0.2.1',
       blockbench: Blockbench.version,
       ...folders,
-      active: current()?.handle,
+      active: active?.handle,
+      ...(refCount ? { references: refCount } : {}),
       tabs: [...docs.values()].map(summary),
       unmanaged: ModelProject.all.length - docs.size,
       formats: ['free', 'bedrock'],
@@ -449,9 +497,205 @@ async function dispatch(name, a) {
   }
   return { project: d.handle, revision, ...result }
 }
+function texturePng(t) {
+  const url =
+    typeof t.getDataURL === 'function'
+      ? t.getDataURL()
+      : t.canvas?.toDataURL?.('image/png') || t.source || t.img?.src || ''
+  const m = /^data:image\/png;base64,([a-z0-9+/]+=*)$/i.exec(url)
+  if (!m)
+    fail('render_failed', `Unable to read PNG pixels for texture "${t.name}"`)
+  return m[1]
+}
+function uvLimit(tex) {
+  const w =
+    (tex &&
+      typeof Project.getUVWidth === 'function' &&
+      Project.getUVWidth(tex)) ||
+    tex?.uv_width ||
+    Project.texture_width ||
+    0
+  const h =
+    (tex &&
+      typeof Project.getUVHeight === 'function' &&
+      Project.getUVHeight(tex)) ||
+    tex?.uv_height ||
+    Project.texture_height ||
+    0
+  return [w, h]
+}
+function diagnostics(d, a) {
+  let groups = [...Group.all],
+    elements = [...Outliner.elements]
+  if (a.target) {
+    const n = unique(a.target, allNodes())
+    groups = groups.filter((x) => x === n || x.isChildOf?.(n))
+    elements = elements.filter((x) => x === n || x.isChildOf?.(n))
+  }
+  const issues = []
+  if (Project.format?.id === 'bedrock') {
+    const counts = new Map()
+    for (const g of Group.all) counts.set(g.name, (counts.get(g.name) || 0) + 1)
+    for (const g of groups) {
+      if (counts.get(g.name) > 1)
+        issues.push({
+          code: 'duplicate_bone_name',
+          uuid: g.uuid,
+          name: g.name,
+        })
+    }
+  }
+  const byUuid = new Map(Texture.all.map((t) => [t.uuid, t]))
+  const eps = 1e-4
+  for (const e of elements) {
+    const isMesh = e.type === 'mesh'
+    for (const [face, f] of Object.entries(e.faces || {})) {
+      if (isMesh) {
+        const raw = Array.isArray(f.vertices) ? f.vertices : []
+        const uniq = [...new Set(raw)]
+        const pts = uniq
+          .map((k) => e.vertices?.[k])
+          .filter((p) => Array.isArray(p) && p.length === 3)
+        let degenerate = false
+        if (raw.length === 2) {
+          // Blockbench represents 2-vertex mesh edges as faces.
+          degenerate =
+            pts.length !== 2 ||
+            Math.hypot(
+              pts[1][0] - pts[0][0],
+              pts[1][1] - pts[0][1],
+              pts[1][2] - pts[0][2],
+            ) <= 1e-9
+        } else if (pts.length < 3) {
+          degenerate = true
+        } else {
+          let area2 = 0,
+            maxEdgeSq = 0
+          const a0 = pts[0]
+          for (let i = 0; i < pts.length; i++) {
+            const p = pts[i],
+              q = pts[(i + 1) % pts.length]
+            const dx = q[0] - p[0],
+              dy = q[1] - p[1],
+              dz = q[2] - p[2]
+            const sq = dx * dx + dy * dy + dz * dz
+            if (sq > maxEdgeSq) maxEdgeSq = sq
+          }
+          for (let i = 1; i + 1 < pts.length; i++) {
+            const b = pts[i],
+              c = pts[i + 1]
+            const abx = b[0] - a0[0],
+              aby = b[1] - a0[1],
+              abz = b[2] - a0[2]
+            const acx = c[0] - a0[0],
+              acy = c[1] - a0[1],
+              acz = c[2] - a0[2]
+            area2 += Math.hypot(
+              aby * acz - abz * acy,
+              abz * acx - abx * acz,
+              abx * acy - aby * acx,
+            )
+          }
+          degenerate = maxEdgeSq <= 1e-12 || area2 <= 1e-6 * maxEdgeSq
+        }
+        if (degenerate)
+          issues.push({
+            code: 'degenerate_face',
+            uuid: e.uuid,
+            name: e.name,
+            face,
+          })
+      }
+      // Blockbench uses null for explicitly disabled faces.
+      if (f.texture === null) continue
+      let tex = null
+      if (f.texture !== false && f.texture != null) {
+        const index =
+          typeof f.texture === 'string' && /^(0|[1-9]\d*)$/.test(f.texture)
+            ? Number(f.texture)
+            : f.texture
+        tex =
+          typeof index === 'number'
+            ? Texture.all[index]
+            : byUuid.get(f.texture) ||
+              (typeof f.getTexture === 'function' && f.getTexture()) ||
+              null
+        if (!tex || typeof tex !== 'object') {
+          tex = null
+          issues.push({
+            code: 'missing_texture',
+            uuid: e.uuid,
+            name: e.name,
+            face,
+            texture: f.texture,
+          })
+        }
+      } else if (f.texture === false && typeof f.getTexture === 'function') {
+        const resolved = f.getTexture()
+        if (resolved && typeof resolved === 'object') tex = resolved
+      }
+      const [uvW, uvH] = uvLimit(tex)
+      if (!(uvW > 0 && uvH > 0)) continue
+      if (isMesh) {
+        const coords = Object.values(f.uv || {})
+        if (
+          coords.some(
+            (uv) =>
+              Array.isArray(uv) &&
+              uv.length >= 2 &&
+              (uv[0] < -eps ||
+                uv[0] > uvW + eps ||
+                uv[1] < -eps ||
+                uv[1] > uvH + eps),
+          )
+        )
+          issues.push({
+            code: 'uv_out_of_bounds',
+            uuid: e.uuid,
+            name: e.name,
+            face,
+            bounds: [uvW, uvH],
+          })
+      } else if (!e.box_uv && Array.isArray(f.uv) && f.uv.length === 4) {
+        const [u1, v1, u2, v2] = f.uv
+        if (
+          u1 < -eps ||
+          u1 > uvW + eps ||
+          u2 < -eps ||
+          u2 > uvW + eps ||
+          v1 < -eps ||
+          v1 > uvH + eps ||
+          v2 < -eps ||
+          v2 > uvH + eps
+        )
+          issues.push({
+            code: 'uv_out_of_bounds',
+            uuid: e.uuid,
+            name: e.name,
+            face,
+            uv: f.uv,
+            bounds: [uvW, uvH],
+          })
+      }
+    }
+  }
+  const token = hash(
+    JSON.stringify([d.revision, 'diagnostics', a.target, issues.length]),
+  )
+  const [key, start] = a.cursor?.split(':') || [token, '0']
+  if (key !== token || !/^\d+$/.test(start)) fail('stale_cursor')
+  const end = Number(start) + (a.limit || 50)
+  return {
+    issues: issues.slice(Number(start), end),
+    cursor: end < issues.length ? token + ':' + end : undefined,
+  }
+}
 function inspect(d, a) {
   const section = a.section || 'summary'
   if (section === 'summary') return summary(d)
+  if (section === 'diagnostics') return diagnostics(d, a)
+  if (section === 'textures' && a.pixels && !a.target)
+    fail('invalid_arguments', 'Specify target when requesting texture pixels')
   let list = allNodes()
   if (section === 'selection')
     list = [...Group.multi_selected, ...Outliner.selected]
@@ -478,7 +722,8 @@ function inspect(d, a) {
   const [key, start] = a.cursor?.split(':') || [token, '0']
   if (key !== token || !/^\d+$/.test(start)) fail('stale_cursor')
   const end = Number(start) + (a.limit || 50)
-  const items = list.slice(Number(start), end).map((n) => {
+  const slice = list.slice(Number(start), end)
+  const items = slice.map((n) => {
     const info = {
       uuid: n.uuid,
       name: n.name,
@@ -501,8 +746,7 @@ function inspect(d, a) {
             ]),
           ),
       }
-    n.mesh?.updateWorldMatrix(true, true)
-    const box = n.mesh && new THREE.Box3().setFromObject(n.mesh)
+    n.mesh?.updateWorldMatrix(true, false)
     return {
       ...info,
       origin: n.origin,
@@ -510,8 +754,7 @@ function inspect(d, a) {
       from: n.from,
       to: n.to,
       world: n.mesh?.matrixWorld.toArray(),
-      bounds:
-        box && !box.isEmpty() ? [box.min.toArray(), box.max.toArray()] : null,
+      bounds: geometryBounds(n),
       textures: [
         ...new Set(
           Object.values(n.faces || {})
@@ -521,5 +764,11 @@ function inspect(d, a) {
       ],
     }
   })
-  return { items, cursor: end < list.length ? token + ':' + end : undefined }
+  return {
+    items,
+    cursor: end < list.length ? token + ':' + end : undefined,
+    ...(section === 'textures' && a.pixels && slice[0]
+      ? { images: [texturePng(slice[0])] }
+      : {}),
+  }
 }

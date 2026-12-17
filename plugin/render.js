@@ -6,6 +6,21 @@ const directions = {
   top: [0, 1, 0.0001],
   bottom: [0, -1, 0.0001],
   iso: [1, 0.75, -1],
+  iso_back: [-1, 0.75, 1],
+}
+function viewBasis(dir) {
+  const z = new THREE.Vector3(...dir).normalize()
+  const right = new THREE.Vector3(0, 1, 0).cross(z).normalize()
+  const up = z.clone().cross(right).normalize()
+  return {
+    dir: z,
+    right,
+    up,
+    minX: Infinity,
+    maxX: -Infinity,
+    minY: Infinity,
+    maxY: -Infinity,
+  }
 }
 function render(a) {
   const width = a.width || 768,
@@ -55,19 +70,38 @@ function render(a) {
         for (const [n] of visible)
           if (n.mesh && !nodes.includes(n)) n.mesh.visible = false
     }
+    const projections = new Map()
+    if (!a.camera) {
+      for (const view of views) {
+        if (directions[view] && !projections.has(view))
+          projections.set(view, viewBasis(directions[view]))
+      }
+    }
     for (const t of times) {
       pose(t)
       // Exclude transient child objects such as selection outlines and handles.
       for (const { mesh } of nodes) {
         if (!mesh?.visible || !mesh.geometry) continue
-        mesh.geometry.computeBoundingBox()
-        box.union(
-          mesh.geometry.boundingBox.clone().applyMatrix4(mesh.matrixWorld),
-        )
+        eachGeometryCorner(mesh, (p) => {
+          box.expandByPoint(p)
+          for (const proj of projections.values()) {
+            const px = p.dot(proj.right),
+              py = p.dot(proj.up)
+            if (px < proj.minX) proj.minX = px
+            if (px > proj.maxX) proj.maxX = px
+            if (py < proj.minY) proj.minY = py
+            if (py > proj.maxY) proj.maxY = py
+          }
+        })
       }
     }
-    const center = box.getCenter(new THREE.Vector3()),
-      span = Math.max(1, box.getSize(new THREE.Vector3()).length() * 1.12)
+    const empty = box.isEmpty()
+    const center = empty
+        ? new THREE.Vector3()
+        : box.getCenter(new THREE.Vector3()),
+      diag = empty ? 1 : Math.max(1, box.getSize(new THREE.Vector3()).length()),
+      span = Math.max(1, diag * 1.12),
+      dist = diag * 2
     r.setPixelRatio(1)
     r.setSize(width, height, false)
     Canvas.scene.background = a.background
@@ -87,27 +121,37 @@ function render(a) {
             cam.left = -cam.right
           }
         } else {
-          const opt = a.camera || {},
-            h = opt.span || span / Math.min(1, aspect)
+          const opt = a.camera || {}
+          let h
+          if (a.camera) h = opt.span || span / Math.min(1, aspect)
+          else if (empty) h = 1.12 / Math.min(1, aspect)
+          else {
+            const proj = projections.get(view)
+            const cx = center.dot(proj.right),
+              cy = center.dot(proj.up)
+            const pw =
+              Math.max(Math.abs(proj.maxX - cx), Math.abs(proj.minX - cx)) * 2
+            const ph =
+              Math.max(Math.abs(proj.maxY - cy), Math.abs(proj.minY - cy)) * 2
+            h = Math.max(0.01, Math.max(ph, pw / aspect) * 1.12)
+          }
+          const far = Math.max(100000, dist * 4)
           cam =
             opt.projection === 'perspective'
-              ? new THREE.PerspectiveCamera(opt.fov || 45, aspect, 0.01, 100000)
+              ? new THREE.PerspectiveCamera(opt.fov || 45, aspect, 0.01, far)
               : new THREE.OrthographicCamera(
                   (-h * aspect) / 2,
                   (h * aspect) / 2,
                   h / 2,
                   -h / 2,
                   0.01,
-                  100000,
+                  far,
                 )
           if (a.camera) cam.position.fromArray(opt.position)
           else
             cam.position
               .copy(center)
-              .addScaledVector(
-                new THREE.Vector3(...directions[view]).normalize(),
-                span * 2,
-              )
+              .addScaledVector(projections.get(view).dir, dist)
           cam.lookAt(opt.target ? new THREE.Vector3(...opt.target) : center)
         }
         cam.updateProjectionMatrix()
@@ -146,6 +190,7 @@ function render(a) {
     return {
       images,
       frames,
+      bounds: empty ? null : [box.min.toArray(), box.max.toArray()],
       width: sheet ? canvas.width : width,
       height: sheet ? canvas.height : height,
     }

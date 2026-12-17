@@ -50,19 +50,37 @@ function read(p, max = 32 * 1024 * 1024) {
     fail('unsupported_asset', 'File too large or invalid: ' + p)
   return fs.readFileSync(p)
 }
-function png(b) {
-  if (
-    b.length < 33 ||
-    b.readUInt32BE(0) !== 0x89504e47 ||
-    b.readUInt32BE(16) * b.readUInt32BE(20) > 16777216
-  )
-    fail('invalid_png')
+function png(b, name = '') {
+  const prefix = name ? `Invalid PNG (${name}): ` : 'Invalid PNG: '
+  if (b.length < 33 || b.readUInt32BE(0) !== 0x89504e47)
+    fail('invalid_png', prefix + 'bad PNG header')
+  const w = b.readUInt32BE(16),
+    h = b.readUInt32BE(20)
+  if (!w || !h || w * h > 16777216)
+    fail('invalid_png', `${prefix}dimensions ${w}x${h} out of bounds`)
   return 'data:image/png;base64,' + b.toString('base64')
+}
+function parseJson(raw, filePath, reviver) {
+  try {
+    return JSON.parse(raw.toString('utf8').replace(/^\uFEFF/, ''), reviver)
+  } catch (e) {
+    if (e instanceof SyntaxError)
+      fail(
+        'invalid_json',
+        `Invalid JSON in ${path.basename(filePath)}: ${e.message}`,
+      )
+    throw e
+  }
 }
 function clean(model, source, hashes) {
   const format = model.meta?.model_format
-  if (!['free', 'bedrock'].includes(format) || !Array.isArray(model.elements))
-    fail('unsupported_format')
+  if (!['free', 'bedrock'].includes(format))
+    fail(
+      'unsupported_format',
+      `Unsupported meta.model_format ${JSON.stringify(format)}; expected "free" or "bedrock"`,
+    )
+  if (!Array.isArray(model.elements))
+    fail('unsupported_format', 'Expected top-level elements array')
   for (const k of [
     'backgrounds',
     'skin_model',
@@ -72,34 +90,48 @@ function clean(model, source, hashes) {
     'reference_images',
     'export_options',
   ]) {
-    if (model[k] && Object.keys(model[k]).length) fail('unsupported_asset', k)
+    if (model[k] && Object.keys(model[k]).length)
+      fail('unsupported_asset', `Unsupported project section: ${k}`)
   }
   const deps = [source],
     textures = model.textures || []
   let bytes = 0
   for (const t of textures) {
-    if (t.layers?.length) fail('unsupported_asset', 'Texture layers')
+    const texLabel = t.name || t.uuid || 'unnamed'
+    if (t.layers?.length)
+      fail('unsupported_asset', `Texture "${texLabel}" uses unsupported layers`)
     const link = t.relative_path || t.path
     let b
     if (link) {
-      if (/^[\\/]{2}|^[a-z]+:\/\//i.test(link)) fail('blocked_path')
+      if (/^[\\/]{2}|^[a-z]+:\/\//i.test(link))
+        fail(
+          'blocked_path',
+          `Texture "${texLabel}" has disallowed path: ${link}`,
+        )
       const p = checked(path.resolve(path.dirname(source), link))
-      if (!/\.png$/i.test(p)) fail('unsupported_asset', 'Linked PNG required')
+      if (!/\.png$/i.test(p))
+        fail(
+          'unsupported_asset',
+          `Texture "${texLabel}" linked file must be .png: ${link}`,
+        )
       b = read(p, 16777216)
       deps.push(p)
       hashes.set(p, hash(b))
     } else {
       if (!/^data:image\/png;base64,[a-z0-9+/]+=*$/i.test(t.source))
-        fail('missing_dependency', t.name)
+        fail(
+          'missing_dependency',
+          `Texture "${texLabel}" requires a valid base64 PNG source or linked path`,
+        )
       b = Buffer.from(t.source.split(',')[1], 'base64')
     }
     bytes += b.length
     if (bytes > 48 * 1024 * 1024)
-      fail('unsupported_asset', 'Texture budget exceeded')
+      fail('unsupported_asset', 'Texture budget exceeded (48 MiB max)')
     delete t.path
     delete t.relative_path
     t.internal = true
-    t.source = png(b)
+    t.source = png(b, link || texLabel)
   }
   for (const a of model.animations || []) {
     if (
@@ -108,78 +140,128 @@ function clean(model, source, hashes) {
         k.data_points?.some((p) => p.file),
       )
     )
-      fail('unsupported_asset', 'External animation media')
+      fail(
+        'unsupported_asset',
+        `Animation "${a.name || a.uuid || 'unnamed'}" references external media`,
+      )
   }
-  const ids = new Set()
-  for (const e of [
-    ...model.elements,
-    ...(model.groups || []),
-    ...textures,
-    ...(model.animations || []),
-  ]) {
-    if (!e.uuid || ids.has(e.uuid))
-      fail('invalid_project', 'Expected unique UUIDs')
-    ids.add(e.uuid)
+  const ids = new Map()
+  const labeled = [
+    ...model.elements.map((e) => ['element', e]),
+    ...(model.groups || []).map((g) => ['group', g]),
+    ...textures.map((t) => ['texture', t]),
+    ...(model.animations || []).map((a) => ['animation', a]),
+  ]
+  for (const [kind, e] of labeled) {
+    const desc = `${kind}${e.name ? ` "${e.name}"` : ''}`
+    if (!e.uuid) fail('invalid_project', `Missing uuid on ${desc}`)
+    if (ids.has(e.uuid))
+      fail(
+        'invalid_project',
+        `Duplicate uuid "${e.uuid}" on ${desc} (already used by ${ids.get(e.uuid)})`,
+      )
+    ids.set(e.uuid, desc)
   }
   for (const e of model.elements) {
-    if (!['cube', 'mesh'].includes(e.type || 'cube'))
-      fail('unsupported_asset', e.type)
-    for (const f of Object.values(e.faces || {})) {
-      if (f.texture != null && !textures[f.texture] && f.texture !== false)
-        fail('missing_dependency', 'Face texture')
+    const kind = e.type || 'cube'
+    if (!['cube', 'mesh'].includes(kind))
+      fail(
+        'unsupported_asset',
+        `Unsupported element type "${kind}" on "${e.name || e.uuid}"`,
+      )
+    for (const [face, f] of Object.entries(e.faces || {})) {
+      if (f.texture != null && f.texture !== false) {
+        const index =
+          typeof f.texture === 'string' && /^(0|[1-9]\d*)$/.test(f.texture)
+            ? Number(f.texture)
+            : f.texture
+        const valid =
+          Number.isInteger(index) && index >= 0 && index < textures.length
+        if (!valid) {
+          const expected = textures.length
+            ? `expected index 0..${textures.length - 1}`
+            : 'project has no textures'
+          fail(
+            'missing_dependency',
+            `Element "${e.name || e.uuid}" (${e.uuid}) face "${face}" texture=${JSON.stringify(f.texture)} (${expected})`,
+          )
+        }
+      }
     }
   }
   return deps
 }
 function candidate(source) {
   const p = checked(source)
-  if (!/\.bbmodel$/i.test(p)) fail('unsupported_format')
+  if (!/\.bbmodel$/i.test(p))
+    fail('unsupported_format', `Expected .bbmodel file: ${path.basename(p)}`)
   const raw = read(p),
     hashes = new Map([[p, hash(raw)]])
-  const model = JSON.parse(
-    raw.toString('utf8').replace(/^\uFEFF/, ''),
-    (k, v) => {
-      if (['__proto__', 'constructor', 'prototype'].includes(k))
-        fail('invalid_project')
-      return v
-    },
-  )
+  const model = parseJson(raw, p, (k, v) => {
+    if (['__proto__', 'constructor', 'prototype'].includes(k))
+      fail('invalid_project', `Disallowed key "${k}" in ${path.basename(p)}`)
+    return v
+  })
   const deps = clean(model, p, hashes),
     data = JSON.stringify(model)
   const manifest = p + '.lite.json'
   if (fs.existsSync(manifest)) {
-    const expected = JSON.parse(read(checked(manifest), 1024 * 1024))
+    const expected = parseJson(read(checked(manifest), 1024 * 1024), manifest)
+    if (!expected || typeof expected !== 'object' || Array.isArray(expected))
+      fail(
+        'invalid_json',
+        `Expected JSON object in manifest ${path.basename(manifest)}`,
+      )
     for (const [file, digest] of hashes) {
       const name = path
         .relative(path.dirname(p), file)
         .split(path.sep)
         .join('/')
       if (expected[name] !== digest)
-        fail('incomplete_write', 'Bundle does not match manifest')
+        fail(
+          'incomplete_write',
+          expected[name]
+            ? `Manifest digest mismatch for "${name}" in ${path.basename(manifest)}`
+            : `Manifest ${path.basename(manifest)} is missing entry for "${name}"`,
+        )
     }
     deps.push(manifest)
   }
   return { source: p, deps, data, digest: hash(data) }
 }
 async function stable(p) {
+  let last
   for (let i = 0; i < 3; i++) {
     try {
       const a = candidate(p)
       await delay(90 * (i + 1))
       if (candidate(p).digest === a.digest) return a
+      last = null
     } catch (e) {
       if (
-        !['ENOENT', 'EBUSY', 'invalid_png', 'incomplete_write'].includes(
-          e.code,
-        ) &&
-        !(e instanceof SyntaxError)
+        ![
+          'ENOENT',
+          'EBUSY',
+          'invalid_png',
+          'invalid_json',
+          'incomplete_write',
+        ].includes(e.code)
       )
         throw e
-      if (i === 2 && e.code === 'ENOENT') fail('missing_dependency', e.path)
+      last = e
+      if (i === 2 && e.code === 'ENOENT')
+        fail('missing_dependency', e.path || e.message)
       await delay(100)
     }
   }
-  fail('incomplete_write')
+  if (last) {
+    if (last.code === 'EBUSY') fail('busy', last.message || 'File is busy')
+    throw last
+  }
+  fail(
+    'incomplete_write',
+    `File kept changing during read: ${path.basename(p)}`,
+  )
 }
 function saveHistory(source, data, category, detail = {}) {
   const dir = path.join(cache, hash(keyOf(source)))

@@ -3,6 +3,8 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import path from 'node:path'
 import os from 'node:os'
+import vm from 'node:vm'
+import crypto from 'node:crypto'
 import { fileRequest } from '../files.js'
 import { client } from './client.js'
 import { WebSocket } from 'ws'
@@ -104,8 +106,11 @@ test('real stdio discovery, offline status, invalid calls and unauthenticated pe
     'bb_render',
     'bb_status',
   ])
-  const camera = tools.find((t) => t.name === 'bb_render').inputSchema
-    .properties.camera.properties
+  const renderSchema = tools.find((t) => t.name === 'bb_render').inputSchema
+  assert.ok(renderSchema.properties.views.items.enum.includes('iso_back'))
+  const inspectSchema = tools.find((t) => t.name === 'bb_inspect').inputSchema
+  assert.ok(inspectSchema.properties.section.enum.includes('diagnostics'))
+  const camera = renderSchema.properties.camera.properties
   for (const v of [camera.position, camera.target]) {
     assert.equal(v.items.type, 'number')
     assert.equal(v.minItems, 3)
@@ -116,10 +121,717 @@ test('real stdio discovery, offline status, invalid calls and unauthenticated pe
   assert.ok(bytes < 12288)
   const status = await c.callTool({ name: 'bb_status', arguments: {} })
   assert.equal(JSON.parse(status.content[0].text).connected, false)
-  for (const name of ['bb_refresh', 'bb_unknown'])
-    assert.ok((await c.callTool({ name, arguments: {} })).isError)
+  const missingProject = await c.callTool({ name: 'bb_refresh', arguments: {} })
+  assert.ok(missingProject.isError)
+  const missingErr = JSON.parse(missingProject.content[0].text).error
+  assert.equal(missingErr.code, 'invalid_arguments')
+  assert.match(missingErr.message, /project/)
+  const badCam = await c.callTool({
+    name: 'bb_render',
+    arguments: {
+      camera: {
+        position: [1, 2],
+        target: [0, 0, 0],
+        projection: 'orthographic',
+      },
+    },
+  })
+  assert.ok(badCam.isError)
+  assert.match(
+    JSON.parse(badCam.content[0].text).error.message,
+    /camera\.position/,
+  )
+  const unknown = await c.callTool({ name: 'bb_unknown', arguments: {} })
+  assert.ok(unknown.isError)
+  assert.match(JSON.parse(unknown.content[0].text).error.message, /bb_unknown/)
   const s = new WebSocket('ws://127.0.0.1:' + port)
   await once(s, 'message')
   s.send(JSON.stringify({ role: 'peer', version: 1, proof: 'wrong' }))
   await once(s, 'close')
+})
+
+test('specific validation errors in files.js', async () => {
+  const errRoot = path.join(tmp, 'errors')
+  fs.mkdirSync(errRoot)
+  const runIo = (op, ...args) =>
+    fileRequest({ op, args, allowed: [errRoot], protectedPaths: [] })
+
+  const badJson = path.join(errRoot, 'broken.bbmodel')
+  fs.writeFileSync(badJson, '{')
+  await assert.rejects(runIo('stable', badJson), (e) => {
+    assert.equal(e.code, 'invalid_json')
+    assert.match(e.message, /broken\.bbmodel/)
+    return true
+  })
+
+  const badManifestModel = path.join(errRoot, 'man.bbmodel')
+  fs.writeFileSync(badManifestModel, JSON.stringify(model))
+  fs.writeFileSync(badManifestModel + '.lite.json', '{bad')
+  await assert.rejects(runIo('stable', badManifestModel), (e) => {
+    assert.equal(e.code, 'invalid_json')
+    assert.match(e.message, /man\.bbmodel\.lite\.json/)
+    return true
+  })
+  fs.writeFileSync(
+    badManifestModel + '.lite.json',
+    JSON.stringify({ 'man.bbmodel': '0'.repeat(64) }),
+  )
+  await assert.rejects(runIo('stable', badManifestModel), (e) => {
+    assert.equal(e.code, 'incomplete_write')
+    assert.match(e.message, /man\.bbmodel/)
+    return true
+  })
+
+  const badFormat = path.join(errRoot, 'fmt.bbmodel')
+  fs.writeFileSync(
+    badFormat,
+    JSON.stringify({ meta: { model_format: 'java_block' }, elements: [] }),
+  )
+  await assert.rejects(runIo('stable', badFormat), (e) => {
+    assert.equal(e.code, 'unsupported_format')
+    assert.match(e.message, /java_block/)
+    return true
+  })
+
+  const dupUuid = path.join(errRoot, 'dup.bbmodel')
+  fs.writeFileSync(
+    dupUuid,
+    JSON.stringify({
+      meta: { model_format: 'free' },
+      elements: [
+        { name: 'LeftLeg', uuid: 'same-id' },
+        { name: 'RightLeg', uuid: 'same-id' },
+      ],
+    }),
+  )
+  await assert.rejects(runIo('stable', dupUuid), (e) => {
+    assert.equal(e.code, 'invalid_project')
+    assert.match(e.message, /same-id/)
+    assert.match(e.message, /RightLeg/)
+    assert.match(e.message, /LeftLeg/)
+    return true
+  })
+
+  const badFaceTex = path.join(errRoot, 'face.bbmodel')
+  fs.writeFileSync(
+    badFaceTex,
+    JSON.stringify({
+      meta: { model_format: 'free' },
+      elements: [
+        {
+          name: 'LeftWing',
+          uuid: 'wing-1',
+          faces: { north: { texture: 'toString' } },
+        },
+      ],
+      textures: [],
+    }),
+  )
+  await assert.rejects(runIo('stable', badFaceTex), (e) => {
+    assert.equal(e.code, 'missing_dependency')
+    assert.match(e.message, /LeftWing/)
+    assert.match(e.message, /north/)
+    return true
+  })
+
+  // Canonical numeric-string texture index ("0") remains compatible
+  const tinyPng =
+    'data:image/png;base64,' +
+    Buffer.concat([
+      Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+      Buffer.from([0, 0, 0, 13, 0x49, 0x48, 0x44, 0x52]),
+      Buffer.from([0, 0, 0, 1, 0, 0, 0, 1, 8, 6, 0, 0, 0, 0, 0, 0, 0]),
+    ]).toString('base64')
+  const strIndexModel = path.join(errRoot, 'str-index.bbmodel')
+  fs.writeFileSync(
+    strIndexModel,
+    JSON.stringify({
+      meta: { model_format: 'free' },
+      elements: [
+        {
+          name: 'Box',
+          uuid: 'box-1',
+          faces: { north: { texture: '0' } },
+        },
+      ],
+      textures: [{ name: 't', uuid: 'tex-1', source: tinyPng }],
+    }),
+  )
+  const strIndexRes = await runIo('stable', strIndexModel)
+  assert.ok(strIndexRes.digest)
+
+  const badPng = path.join(errRoot, 'bad.png')
+  fs.writeFileSync(badPng, 'not-a-png')
+  const badPngModel = path.join(errRoot, 'badpng.bbmodel')
+  fs.writeFileSync(
+    badPngModel,
+    JSON.stringify({
+      meta: { model_format: 'free' },
+      elements: [],
+      textures: [{ name: 'skin', uuid: 't-1', relative_path: 'bad.png' }],
+    }),
+  )
+  await assert.rejects(runIo('stable', badPngModel), (e) => {
+    assert.equal(e.code, 'invalid_png')
+    assert.match(e.message, /bad\.png/)
+    return true
+  })
+})
+
+function makePluginEnv() {
+  class Vector3 {
+    constructor(x = 0, y = 0, z = 0) {
+      this.x = x
+      this.y = y
+      this.z = z
+    }
+    set(x, y, z) {
+      this.x = x
+      this.y = y
+      this.z = z
+      return this
+    }
+    copy(v) {
+      return this.set(v.x, v.y, v.z)
+    }
+    clone() {
+      return new Vector3(this.x, this.y, this.z)
+    }
+    fromArray(a) {
+      return this.set(a[0], a[1], a[2])
+    }
+    toArray() {
+      return [this.x, this.y, this.z]
+    }
+    length() {
+      return Math.hypot(this.x, this.y, this.z)
+    }
+    normalize() {
+      const l = this.length() || 1
+      return this.set(this.x / l, this.y / l, this.z / l)
+    }
+    dot(v) {
+      return this.x * v.x + this.y * v.y + this.z * v.z
+    }
+    cross(v) {
+      return this.set(
+        this.y * v.z - this.z * v.y,
+        this.z * v.x - this.x * v.z,
+        this.x * v.y - this.y * v.x,
+      )
+    }
+    addScaledVector(v, s) {
+      return this.set(this.x + v.x * s, this.y + v.y * s, this.z + v.z * s)
+    }
+    applyMatrix4(m) {
+      const e = m.elements
+      const x = this.x,
+        y = this.y,
+        z = this.z
+      return this.set(
+        e[0] * x + e[4] * y + e[8] * z + e[12],
+        e[1] * x + e[5] * y + e[9] * z + e[13],
+        e[2] * x + e[6] * y + e[10] * z + e[14],
+      )
+    }
+  }
+  class Vector2 {
+    constructor(x = 0, y = 0) {
+      this.x = x
+      this.y = y
+    }
+  }
+  class Box3 {
+    constructor(
+      min = new Vector3(Infinity, Infinity, Infinity),
+      max = new Vector3(-Infinity, -Infinity, -Infinity),
+    ) {
+      this.min = min
+      this.max = max
+    }
+    isEmpty() {
+      return (
+        this.max.x < this.min.x ||
+        this.max.y < this.min.y ||
+        this.max.z < this.min.z
+      )
+    }
+    expandByPoint(p) {
+      this.min.set(
+        Math.min(this.min.x, p.x),
+        Math.min(this.min.y, p.y),
+        Math.min(this.min.z, p.z),
+      )
+      this.max.set(
+        Math.max(this.max.x, p.x),
+        Math.max(this.max.y, p.y),
+        Math.max(this.max.z, p.z),
+      )
+      return this
+    }
+    getCenter(t) {
+      return t.set(
+        (this.min.x + this.max.x) / 2,
+        (this.min.y + this.max.y) / 2,
+        (this.min.z + this.max.z) / 2,
+      )
+    }
+    getSize(t) {
+      return t.set(
+        this.max.x - this.min.x,
+        this.max.y - this.min.y,
+        this.max.z - this.min.z,
+      )
+    }
+    setFromObject() {
+      throw Error('setFromObject must not be called for geometry bounds')
+    }
+  }
+  class OrthographicCamera {
+    constructor(left, right, top, bottom, near, far) {
+      Object.assign(this, {
+        left,
+        right,
+        top,
+        bottom,
+        near,
+        far,
+        zoom: 1,
+        isOrthographicCamera: true,
+        position: new Vector3(),
+      })
+    }
+    lookAt() {}
+    updateProjectionMatrix() {}
+    clone() {
+      return Object.assign(
+        new OrthographicCamera(
+          this.left,
+          this.right,
+          this.top,
+          this.bottom,
+          this.near,
+          this.far,
+        ),
+        { position: this.position.clone(), zoom: this.zoom },
+      )
+    }
+  }
+  class PerspectiveCamera {
+    constructor(fov, aspect, near, far) {
+      Object.assign(this, {
+        fov,
+        aspect,
+        near,
+        far,
+        zoom: 1,
+        isPerspectiveCamera: true,
+        position: new Vector3(),
+      })
+    }
+    lookAt() {}
+    updateProjectionMatrix() {}
+  }
+  const identityMatrix = () => ({
+    elements: [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1],
+    toArray() {
+      return [...this.elements]
+    },
+  })
+  const makeMesh = (min, max, offset = [0, 0, 0]) => {
+    const m = identityMatrix()
+    m.elements[12] = offset[0]
+    m.elements[13] = offset[1]
+    m.elements[14] = offset[2]
+    return {
+      visible: true,
+      matrixWorld: m,
+      updateWorldMatrix() {},
+      geometry: {
+        boundingBox: null,
+        computeBoundingBox() {
+          this.boundingBox = new Box3(new Vector3(...min), new Vector3(...max))
+        },
+      },
+    }
+  }
+  const renderedCameras = []
+  const env = {
+    THREE: {
+      Vector3,
+      Vector2,
+      Box3,
+      Color: class {
+        constructor(v) {
+          this.v = v
+        }
+      },
+      OrthographicCamera,
+      PerspectiveCamera,
+    },
+    renderedCameras,
+    makeMesh,
+    fail(code, message = code) {
+      throw Object.assign(Error(message), { code })
+    },
+    hash: (s) => crypto.createHash('sha256').update(s).digest('hex'),
+    id: () => crypto.randomUUID(),
+    keyOf: (p) => p,
+    context: null,
+    online: true,
+    refs: new Map(),
+    io: async (op) =>
+      op === 'workspaces' ? { workspace: null, allowedFolders: [] } : null,
+    Blockbench: { version: '5.2.4' },
+    Project: {
+      uuid: 'tab-1',
+      name: 'test',
+      save_path: '/p.bbmodel',
+      saved: true,
+      format: { id: 'free' },
+      texture_width: 16,
+      texture_height: 16,
+    },
+    ModelProject: { all: [] },
+    Group: { all: [], multi_selected: [] },
+    Outliner: { elements: [], selected: [] },
+    Texture: { all: [], selected: null },
+    Animation: { all: [], selected: null },
+    Modes: { selected: { select() {} }, options: { animate: { select() {} } } },
+    Timeline: {
+      time: 0,
+      playing: false,
+      pause() {},
+      setTime(t) {
+        this.time = t
+      },
+      start() {},
+    },
+    Animator: { preview() {} },
+    Undo: { current_save: null, index: 0 },
+    Codecs: {
+      project: {
+        compile: () => ({
+          meta: { model_format: 'free' },
+          elements: [],
+          textures: [],
+          animations: [],
+        }),
+      },
+    },
+    Canvas: {
+      scene: { background: null, updateMatrixWorld() {} },
+      withoutGizmos: (fn) => fn(),
+      updateVisibility() {},
+    },
+    Preview: {
+      selected: {
+        camera: new OrthographicCamera(-8, 8, 8, -8, 0.01, 1000),
+        controls: { target: new Vector3(), update() {} },
+        loadAnglePreset() {},
+        render() {},
+        renderer: {
+          getSize: () => new Vector2(320, 320),
+          getPixelRatio: () => 1,
+          setPixelRatio() {},
+          setSize() {},
+          render(_scene, cam) {
+            renderedCameras.push(cam)
+          },
+          domElement: {
+            toDataURL: () =>
+              'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAAB',
+          },
+        },
+      },
+    },
+    document: {
+      createElement: () => ({
+        width: 0,
+        height: 0,
+        getContext: () => ({
+          drawImage() {},
+          fillRect() {},
+          fillText() {},
+        }),
+        toDataURL: () =>
+          'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAAB',
+      }),
+    },
+    unselectAll() {},
+    Buffer,
+    Map,
+    Set,
+    Array,
+    Object,
+    Math,
+    JSON,
+    Date,
+    RegExp,
+    Number,
+    String,
+    Error,
+  }
+  env.ModelProject.all = [env.Project]
+  const src =
+    fs.readFileSync('plugin/editor.js', 'utf8') +
+    '\n' +
+    fs.readFileSync('plugin/render.js', 'utf8') +
+    '\n;globalThis.__exports = { unique, geometryBounds, render, inspect, diagnostics, dispatch, docs };'
+  vm.runInNewContext(src, env)
+  return env
+}
+
+test('plugin bounds, ambiguous target, render framing, texture pixels, references and diagnostics', async () => {
+  const env = makePluginEnv()
+  const { unique, geometryBounds, render, inspect, dispatch, docs } =
+    env.__exports
+
+  const rootGroup = {
+    uuid: 'g-root',
+    name: 'rig',
+    parent: 'root',
+    isChildOf: () => false,
+  }
+  const dupA = {
+    uuid: 'g-a',
+    name: 'arm',
+    parent: rootGroup,
+    isChildOf: (p) => p === rootGroup,
+  }
+  const dupB = {
+    uuid: 'g-b',
+    name: 'arm',
+    parent: rootGroup,
+    isChildOf: (p) => p === rootGroup,
+  }
+  const cube = {
+    uuid: 'c-1',
+    name: 'spear',
+    type: 'cube',
+    parent: dupA,
+    isChildOf: (p) => p === dupA || p === rootGroup,
+    box_uv: false,
+    mesh: env.makeMesh([0, 0, 0], [1, 1, 16]),
+    faces: {
+      north: { uv: [0, 0, 16, 16], texture: 't-1' },
+      south: { uv: [16, 16, 0, 0], texture: 't-1' }, // mirrored valid UV
+      east: { uv: [0, 0, 99, 99], texture: null }, // explicitly disabled face: must NOT flag UV
+      west: {
+        uv: [0, 0, 16, 16],
+        texture: false,
+        getTexture: () => tex,
+      }, // default-texture face with valid UV
+      up: { uv: [12, 0, 20, 8], texture: 't-1' }, // out of bounds!
+      down: { uv: [0, 0, 8, 8], texture: 'missing-tex' }, // missing texture!
+    },
+  }
+  const meshElem = {
+    uuid: 'm-1',
+    name: 'blade',
+    type: 'mesh',
+    parent: rootGroup,
+    isChildOf: (p) => p === rootGroup,
+    mesh: env.makeMesh([0, 0, 0], [1, 1, 1], [1, 0, 0]),
+    vertices: {
+      v0: [0, 0, 0],
+      v1: [1, 0, 0],
+      v2: [2, 0, 0], // collinear with v0-v1 -> degenerate
+      v3: [0, 1, 0],
+      m0: [0, 0, 0],
+      m1: [0.01, 0, 0],
+      m2: [0, 0.01, 0], // valid miniature triangle
+    },
+    faces: {
+      f_bad: { vertices: ['v0', 'v1', 'v2'], texture: 't-1', uv: {} },
+      f_edge: {
+        vertices: ['v0', 'v1'],
+        texture: 't-1',
+        uv: { v0: [0, 0], v1: [8, 0] },
+      }, // valid 2-vertex edge: must NOT flag degenerate
+      f_mini: {
+        vertices: ['m0', 'm1', 'm2'],
+        texture: 't-1',
+        uv: { m0: [0, 0], m1: [1, 0], m2: [0, 1] },
+      }, // valid miniature triangle: must NOT flag degenerate
+      f_ok: {
+        vertices: ['v0', 'v1', 'v3'],
+        texture: 't-1',
+        uv: { v0: [0, 0], v1: [8, 0], v3: [0, 8] },
+      },
+      f_uv: {
+        vertices: ['v0', 'v1', 'v3'],
+        texture: 't-1',
+        uv: { v0: [0, 0], v1: [20, 0], v3: [0, 8] },
+      },
+    },
+  }
+  const tex = {
+    uuid: 't-1',
+    name: 'paint',
+    width: 16,
+    height: 16,
+    getDataURL: () => 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAAB',
+  }
+  env.Group.all = [rootGroup, dupA, dupB]
+  env.Outliner.elements = [cube, meshElem]
+  env.Texture.all = [tex]
+
+  // 1. Ambiguous target lists candidate UUIDs and hierarchy paths
+  assert.throws(
+    () => unique('arm', env.Group.all),
+    (e) => {
+      assert.equal(e.code, 'ambiguous_target')
+      assert.match(e.message, /g-a/)
+      assert.match(e.message, /g-b/)
+      assert.match(e.message, /rig\/arm/)
+      return true
+    },
+  )
+
+  const plain = (v) => JSON.parse(JSON.stringify(v))
+
+  // 2. Shared geometryBounds aggregates Group descendants without calling setFromObject
+  assert.deepEqual(plain(geometryBounds(cube)), [
+    [0, 0, 0],
+    [1, 1, 16],
+  ])
+  assert.deepEqual(plain(geometryBounds(rootGroup)), [
+    [0, 0, 0],
+    [2, 1, 16],
+  ])
+
+  // 3. Render orthographic tight framing, end-on depth clearance, iso_back, and top-level bounds
+  env.Outliner.elements = [cube]
+  const endOn = render({ views: ['north'], width: 256, height: 256 })
+  assert.deepEqual(plain(endOn.bounds), [
+    [0, 0, 0],
+    [1, 1, 16],
+  ])
+  // End-on 1x1x16 spear: projected width/height = 1 -> span = 1.12 (~89% frame fill), not diag ~18!
+  assert.ok(Math.abs(endOn.frames[0].camera.span - 1.12) < 1e-6)
+  // Camera distance uses full 3D diagonal (> 32), safely outside z=0 tip
+  assert.ok(endOn.frames[0].camera.position[2] < -20)
+
+  // Landscape 2:1 framing on side view of 1x1x16 spear (projected width=16, height=1)
+  const landscape = render({ views: ['east'], width: 512, height: 256 })
+  assert.ok(Math.abs(landscape.frames[0].camera.span - (16 / 2) * 1.12) < 1e-6)
+
+  // Portrait 1:2 framing on a tall 2x16x2 pillar (projected width=2, height=16)
+  const tall = {
+    ...cube,
+    uuid: 'c-tall',
+    name: 'pillar',
+    mesh: env.makeMesh([0, 0, 0], [2, 16, 2]),
+  }
+  env.Outliner.elements = [tall]
+  const portrait = render({ views: ['south'], width: 256, height: 512 })
+  assert.ok(Math.abs(portrait.frames[0].camera.span - 16 * 1.12) < 1e-6)
+
+  // Stable framing across animation times (union across poses, no zoom pumping)
+  const animCube = {
+    ...cube,
+    uuid: 'c-anim',
+    name: 'walker',
+    mesh: env.makeMesh([0, 0, 0], [2, 2, 2]),
+  }
+  env.Outliner.elements = [animCube]
+  env.Animation.all = [{ uuid: 'a-1', name: 'walk', length: 1, select() {} }]
+  env.Animator.preview = () => {
+    animCube.mesh.matrixWorld.elements[12] = env.Timeline.time * 6
+  }
+  const animRender = render({
+    views: ['south'],
+    animation: 'walk',
+    times: [0, 1],
+    width: 256,
+    height: 256,
+  })
+  assert.equal(animRender.frames.length, 2)
+  assert.deepEqual(
+    plain(animRender.frames[0].camera),
+    plain(animRender.frames[1].camera),
+  )
+  assert.deepEqual(plain(animRender.bounds), [
+    [0, 0, 0],
+    [8, 2, 2],
+  ])
+  env.Animator.preview = () => {}
+
+  // iso_back uses opposite 3/4 horizontal vector (-x, +y, +z relative to center)
+  env.Outliner.elements = [cube]
+  const isoBack = render({ views: ['iso_back'], width: 256, height: 256 })
+  assert.ok(isoBack.frames[0].camera.position[0] < 0.5)
+  assert.ok(isoBack.frames[0].camera.position[1] > 0.5)
+  assert.ok(isoBack.frames[0].camera.position[2] > 8)
+
+  // Empty render returns bounds: null and does not crash
+  env.Outliner.elements = []
+  const emptyRender = render({ views: ['iso'], width: 128, height: 128 })
+  assert.equal(emptyRender.bounds, null)
+
+  // 4. bb_status conditional references count (omitted when 0, included when > 0)
+  const doc = {
+    handle: 'h-1',
+    tab: env.Project,
+    source: '/p.bbmodel',
+    deps: ['/p.bbmodel'],
+    revision: 'rev-1',
+    dirty: false,
+    watch: false,
+    paused: false,
+    issue: null,
+    last: '',
+    counts: { elements: 2, textures: 1, animations: 0 },
+  }
+  docs.set('h-1', doc)
+  const stEmpty = await dispatch('bb_status', {})
+  assert.equal('references' in stEmpty, false)
+  env.refs.set('session', [{ uuid: 'r-1', name: 'Front', data: 'abc' }])
+  const stSession = await dispatch('bb_status', {})
+  assert.equal(stSession.references, 1)
+  env.refs.set('h-1', [
+    { uuid: 'r-2', name: 'Proj1', data: 'abc' },
+    { uuid: 'r-3', name: 'Proj2', data: 'def' },
+  ])
+  const stProj = await dispatch('bb_status', {})
+  assert.equal(stProj.references, 2)
+
+  // 5. Texture pixel inspection requires unique target and returns base64 PNG
+  env.Outliner.elements = [cube, meshElem]
+  assert.throws(() => inspect(doc, { section: 'textures', pixels: true }), {
+    code: 'invalid_arguments',
+  })
+  const texRes = inspect(doc, {
+    section: 'textures',
+    target: 'paint',
+    pixels: true,
+  })
+  assert.equal(texRes.items.length, 1)
+  assert.equal(texRes.images.length, 1)
+  assert.equal(texRes.images[0], 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAAB')
+
+  // 6. Diagnostics: high-confidence issues only + Bedrock duplicate bones + pagination
+  env.Project.format = { id: 'bedrock' }
+  const diag = inspect(doc, { section: 'diagnostics' })
+  const codes = plain(diag.issues.map((i) => i.code)).sort()
+  assert.deepEqual(codes, [
+    'degenerate_face',
+    'duplicate_bone_name',
+    'duplicate_bone_name',
+    'missing_texture',
+    'uv_out_of_bounds',
+    'uv_out_of_bounds',
+  ])
+  // Pagination works cleanly
+  const page1 = inspect(doc, { section: 'diagnostics', limit: 2 })
+  assert.equal(page1.issues.length, 2)
+  assert.ok(page1.cursor)
+  const page2 = inspect(doc, {
+    section: 'diagnostics',
+    limit: 2,
+    cursor: page1.cursor,
+  })
+  assert.equal(page2.issues.length, 2)
+  assert.ok(page2.cursor)
 })
