@@ -147,11 +147,13 @@ Plugin.register('blocksmith_lite', {
   variant: 'desktop',
   onload() {
     panel = makePanel()
+    installProtectionActions()
     connect()
     timer = setInterval(tick, 450)
   },
   onunload() {
     stop()
+    for (const item of protectionActions.splice(0)) item.delete()
     clearInterval(timer)
     panel?.delete()
     styles?.delete()

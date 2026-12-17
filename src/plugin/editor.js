@@ -175,6 +175,14 @@ function summary(d) {
     issue: d.issue,
     lastRefresh: d.last,
     counts: d.counts,
+    ...(d.protection?.length
+      ? {
+          protectedGeometry: d.protection.map(({ uuid, name }) => ({
+            uuid,
+            name,
+          })),
+        }
+      : {}),
   }
 }
 function guard(d, a) {
@@ -319,16 +327,24 @@ async function sync(d, a, source = d?.source, backup = false) {
     if (backup)
       await saveHistory(source, compiled(), 'manual', snapshotInfo('Artist'))
   }
+  let protection = loadProtection(c.source)
   const tab = await stage(c.data, c.source, false, () => {
     ensureRunning()
     if (d) {
       guard(d, { revision: previous })
       if ((d.dirty && !backup) || Undo.current_save) fail('dirty_project')
       state = capture()
+      protection = protectionSnapshot(protection)
+      if (protection.length)
+        localStorage.setItem(
+          protectionKey(c.source),
+          JSON.stringify(protection),
+        )
     }
   })
   let committed = false
   try {
+    checkProtection(protection)
     const lost = state ? restore(state) : []
     const live = fingerprint()
     await io(
@@ -356,6 +372,7 @@ async function sync(d, a, source = d?.source, backup = false) {
     } else d = { handle: id(), watch: a.watch || false }
     committed = true
     Object.assign(d, {
+      protection,
       tab,
       source: c.source,
       deps: c.deps,
@@ -380,6 +397,12 @@ async function sync(d, a, source = d?.source, backup = false) {
       status: previous ? 'applied' : 'opened',
       lost,
     }
+  } catch (e) {
+    if (d && e.code === 'protected_elements') {
+      d.paused = true
+      d.issue = e.message
+    }
+    throw e
   } finally {
     if (!committed) {
       const focused = Project

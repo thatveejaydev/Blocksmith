@@ -1,5 +1,6 @@
 const ui = {
   instructions: [],
+  protection: [],
   instructionHandle: '',
   editText: '',
   editId: '',
@@ -160,6 +161,7 @@ function updatePanel(d) {
     ui.notice = ''
   }
   ui.project = Project?.name || 'No active project'
+  ui.protection = d?.protection || (Project?.save_path ? loadProtection(Project.save_path) : [])
   if (d) updateInstructions(d)
   ui.stats = Project
     ? [

@@ -176,6 +176,7 @@ function makePanel() {
       },
       methods: {
         instructionAction,
+        changeProtection,
         targetLabel,
         action,
         attach,

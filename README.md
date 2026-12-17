@@ -48,6 +48,14 @@ When upgrading, save work and restart Blockbench and all clients sharing the Lit
 - **History** records counts, client labels and isometric preview images where available. Compare two previews, export to an allowed folder, or open a recovered copy without overwriting the live project. Preview framing is automatic per version. Earlier history entries can lack thumbnails. Snapshot saves the live project including unsaved edits to the local recovery store. Manual snapshots remain until archived or removed. History metadata stays on disk. The activity list keeps the last 30 events in memory.
 - **Appearance** follows the Blockbench theme. Use the settings section for allowed folders and connection details.
 
+## AI protection
+
+In a managed tab, select a group or element and choose **Protect selection** in the Lite panel or **Protect selection from AI** in the outliner context menu. Protected groups include their descendants. Use **Unlock selection**, unlock an individual entry, or **Unlock all** in the panel. To release an inherited lock, unlock its parent entry.
+
+Lite compares incoming geometry, names, parent relationships and ancestor transforms before accepting a replacement tab. Keep UUIDs stable. A conflict rejects the entire refresh and pauses watching. Correct the source file or unlock the affected parts, then resume watching. Project summaries list protected roots under `protectedGeometry`. There is no MCP unlock command.
+
+Locks are local to Blockbench and keyed by source path. They cannot prevent external writes to disk or protect copies at other paths. Manual editing remains available. After manually changing a protected part, select it and protect it again to update the stored comparison before closing. If the saved file no longer matches on reopen, open it directly in Blockbench, unlock the affected entries in Lite, then close and reopen through Lite. Textures, UVs and animation tracks are outside the scope of these locks.
+
 ## Select & Instruct
 
 Reload the built plugin and restart MCP clients to pick up the new tool. Open a managed project, select groups or elements in Blockbench, type a change and click **Add instruction**. Each entry captures the selection at that moment. Queue more changes, then click **Copy AI prompt** and paste it into your AI chat. Adding an instruction alone starts no AI work.

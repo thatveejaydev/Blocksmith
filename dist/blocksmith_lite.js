@@ -242,6 +242,14 @@ function summary(d) {
     issue: d.issue,
     lastRefresh: d.last,
     counts: d.counts,
+    ...(d.protection?.length
+      ? {
+          protectedGeometry: d.protection.map(({ uuid, name }) => ({
+            uuid,
+            name,
+          })),
+        }
+      : {}),
   }
 }
 function guard(d, a) {
@@ -386,16 +394,24 @@ async function sync(d, a, source = d?.source, backup = false) {
     if (backup)
       await saveHistory(source, compiled(), 'manual', snapshotInfo('Artist'))
   }
+  let protection = loadProtection(c.source)
   const tab = await stage(c.data, c.source, false, () => {
     ensureRunning()
     if (d) {
       guard(d, { revision: previous })
       if ((d.dirty && !backup) || Undo.current_save) fail('dirty_project')
       state = capture()
+      protection = protectionSnapshot(protection)
+      if (protection.length)
+        localStorage.setItem(
+          protectionKey(c.source),
+          JSON.stringify(protection),
+        )
     }
   })
   let committed = false
   try {
+    checkProtection(protection)
     const lost = state ? restore(state) : []
     const live = fingerprint()
     await io(
@@ -423,6 +439,7 @@ async function sync(d, a, source = d?.source, backup = false) {
     } else d = { handle: id(), watch: a.watch || false }
     committed = true
     Object.assign(d, {
+      protection,
       tab,
       source: c.source,
       deps: c.deps,
@@ -447,6 +464,12 @@ async function sync(d, a, source = d?.source, backup = false) {
       status: previous ? 'applied' : 'opened',
       lost,
     }
+  } catch (e) {
+    if (d && e.code === 'protected_elements') {
+      d.paused = true
+      d.issue = e.message
+    }
+    throw e
   } finally {
     if (!committed) {
       const focused = Project
@@ -1205,8 +1228,122 @@ async function instructionAction(action, item) {
   }
 }
 
+const protectionKey = (source) => 'lite_protection_' + hash(keyOf(source))
+function loadProtection(source) {
+  return JSON.parse(localStorage.getItem(protectionKey(source)) || '[]')
+}
+
+// Compare loaded nodes so defaults omitted by a writer normalize identically.
+// Include ancestors' transforms without locking unrelated sibling branches.
+function protectionSnapshot(roots) {
+  if (!roots.length) return []
+  const nodes = new Map(allNodes().map((n) => [n.uuid, n]))
+  const shape = (n) => [
+    n.uuid,
+    n.name,
+    n.type,
+    n.parent?.uuid,
+    n.origin,
+    n.rotation,
+    n.scale,
+    n.from,
+    n.to,
+    n.inflate,
+    n.stretch,
+    n.rescale,
+    n.visibility,
+    n.export,
+    n.vertices && Object.entries(n.vertices).sort(),
+    n.vertices &&
+      Object.values(n.faces)
+        .map((f) => f.vertices)
+        .sort(),
+  ]
+  return roots.map(({ uuid, name }) => {
+    const node = nodes.get(uuid)
+    if (!node) fail('protected_elements', 'Missing protected part: ' + name)
+    const parts = [],
+      stack = [node]
+    while (stack.length) {
+      const n = stack.pop()
+      parts.push(shape(n))
+      if (n.children) stack.push(...n.children)
+    }
+    parts.sort((a, b) => a[0].localeCompare(b[0]))
+    for (let p = node.parent; p && typeof p === 'object'; p = p.parent)
+      parts.push(shape(p))
+    return {
+      uuid,
+      name: node.name,
+      digest: hash(JSON.stringify([Format.id, parts])),
+    }
+  })
+}
+function checkProtection(roots) {
+  const incoming = protectionSnapshot(roots)
+  const changed = roots.filter((r, i) => r.digest !== incoming[i].digest)
+  if (changed.length)
+    fail(
+      'protected_elements',
+      'Preserve protected geometry and hierarchy: ' +
+        changed.map((r) => r.name).join(', '),
+    )
+}
+function changeProtection(action, uuid) {
+  try {
+    const d = current()
+    const source = Project?.save_path
+    if (!source || context || (d && d.source !== source)) fail('busy')
+    let roots = loadProtection(source)
+    if (action === 'protect') {
+      if (!d) fail('unknown_project')
+      const selection = new Set([...Group.multi_selected, ...Outliner.selected])
+      if (!selection.size) fail('Select a group or element first')
+      for (const n of selection) {
+        let p = n.parent
+        while (p && typeof p === 'object' && !selection.has(p)) p = p.parent
+        if (!selection.has(p) && !roots.some((r) => r.uuid === n.uuid))
+          roots.push({ uuid: n.uuid, name: n.name })
+      }
+      roots = protectionSnapshot(roots)
+    } else if (action === 'all') roots = []
+    else {
+      const ids = new Set(uuid ? [uuid] : selectedTargets().map((t) => t.uuid))
+      roots = roots.filter((r) => !ids.has(r.uuid))
+    }
+    localStorage.setItem(protectionKey(source), JSON.stringify(roots))
+    if (d) {
+      d.protection = roots
+      d.revision = id()
+    }
+    ui.protection = roots
+    ui.error = ''
+  } catch (e) {
+    ui.error = e.message
+  }
+}
+
+const protectionActions = []
+function installProtectionActions() {
+  const menus = new Set([Group, Cube, Mesh].map((type) => type.prototype.menu))
+  for (const [action, name, icon] of [
+    ['protect', 'Protect selection from AI', 'lock'],
+    ['unlock', 'Unlock selection for AI', 'lock_open'],
+  ]) {
+    const item = new Action('lite_' + action, {
+      name,
+      icon,
+      condition: () => !!current() && !context && selectedTargets().length > 0,
+      click: () => changeProtection(action),
+    })
+    protectionActions.push(item)
+    for (const menu of menus) menu?.addAction?.(item)
+  }
+}
+
 const ui = {
   instructions: [],
+  protection: [],
   instructionHandle: '',
   editText: '',
   editId: '',
@@ -1367,6 +1504,7 @@ function updatePanel(d) {
     ui.notice = ''
   }
   ui.project = Project?.name || 'No active project'
+  ui.protection = d?.protection || (Project?.save_path ? loadProtection(Project.save_path) : [])
   if (d) updateInstructions(d)
   ui.stats = Project
     ? [
@@ -1699,6 +1837,7 @@ function makePanel() {
       },
       methods: {
         instructionAction,
+        changeProtection,
         targetLabel,
         action,
         attach,
@@ -1713,7 +1852,7 @@ function makePanel() {
           this.$refs.picker.click()
         },
       },
-      template: "<div class=\"lite-dashboard\" @dragover.prevent @drop.prevent=\"attach\">\n  <div class=\"lite-row\">\n    <strong\n      ><i class=\"lite-dot\" :class=\"{live:ui.online}\"></i>{{ui.status}}</strong\n    >\n    <span class=\"lite-tag\" :class=\"{working:ui.busy}\"\n      >{{ui.busy || (ui.online?'Idle':'Offline')}}</span\n    >\n  </div>\n  <details>\n    <summary>{{sessionSummary}} · {{relative(ui.last)}}</summary>\n    <div v-for=\"c in ui.sessions\" :key=\"c.id\" class=\"lite-card\">\n      <b>{{c.name}}</b> {{c.version}} · {{c.id.slice(0,6)}}\n      <div>{{modelText(c)}}</div>\n      <input\n        v-if=\"!c.model\"\n        type=\"text\"\n        maxlength=\"60\"\n        placeholder=\"Optional model label\"\n        :value=\"ui.aliases[c.id] || c.alias\"\n        @change=\"$set(ui.aliases,c.id,$event.target.value.trim())\"\n      />\n      <button @click=\"sessionAccess(c)\">\n        {{ui.blocked.includes(c.id)?'Allow session':'Block session'}}\n      </button>\n    </div>\n  </details>\n  <div v-if=\"active\" class=\"lite-grid\">\n    <span>Client</span\n    ><b\n      >{{active.name}} {{active.version}}\n      {{ui.blocked.includes(active.id)?'(blocked)':''}}</b\n    >\n    <span>Model</span><b>{{modelText(active)}}</b>\n  </div>\n  <p class=\"lite-warning\" v-if=\"ui.error\">{{ui.error}}</p>\n  <p v-if=\"ui.notice\">{{ui.notice}}</p>\n  <section>\n    <h4>Active project</h4>\n    <strong>{{ui.project}}</strong>\n    <div class=\"lite-meta\">{{ui.stats.join(' · ')}}</div>\n    <template v-if=\"ui.managed\">\n      <div class=\"lite-row lite-meta\">\n        <span :title=\"ui.updated\">{{relative(ui.updated)}}</span\n        ><code>{{ui.revision}}</code>\n      </div>\n      <div v-if=\"ui.dirty\" class=\"lite-warning\">Local edits</div>\n      <div class=\"lite-controls\">\n        <button\n          :class=\"{on:ui.watch}\"\n          :aria-pressed=\"ui.watch\"\n          @click=\"action('watch')\"\n        >\n          Auto refresh {{ui.watch?'on':'off'}}\n        </button>\n        <button :disabled=\"!ui.online\" @click=\"action('refresh')\">\n          Refresh\n        </button>\n        <button v-if=\"ui.watch||ui.paused\" @click=\"action('pause')\">\n          {{ui.paused?'Resume':'Pause'}}\n        </button>\n      </div>\n      <p v-if=\"ui.issue\" class=\"lite-warning\">{{ui.issue}}</p>\n      <details :open=\"ui.issue==='conflict'\" v-if=\"ui.issue||ui.dirty\">\n        <summary>Resolve changes</summary>\n        <div class=\"lite-controls\">\n          <button @click=\"ui.paused || action('pause')\">Keep my edits</button\n          ><button @click=\"action('incoming')\">Open incoming copy</button\n          ><button @click=\"action('reload')\">Back up and reload</button>\n        </div>\n      </details>\n    </template>\n    <div v-else class=\"lite-meta\">\n      Open through Lite to enable sync and history.\n    </div>\n  </section>\n  <section v-if=\"ui.managed\">\n    <h4>Select &amp; Instruct</h4>\n    <div class=\"lite-meta\">{{ui.selectionLabel}}</div>\n    <textarea v-model=\"ui.draft\" maxlength=\"4096\" rows=\"2\" placeholder=\"Describe the change to this selection\" @keydown.stop></textarea>\n    <div class=\"lite-controls\">\n      <button :disabled=\"!ui.draft.trim()\" @click=\"instructionAction('add')\">Add instruction</button>\n      <button v-if=\"instructionGroups.some(g=>g.status==='pending')\" @click=\"instructionAction('copy')\">Copy AI prompt</button>\n    </div>\n    <p v-if=\"ui.instructionError\" class=\"lite-warning\">{{ui.instructionError}}</p>\n    <details v-for=\"g in instructionGroups\" :key=\"g.status\" :open=\"!['completed','archived'].includes(g.status)\">\n      <summary>{{g.label}} ({{g.items.length}})</summary>\n      <div class=\"lite-card\" v-for=\"r in g.items\" :key=\"r.id\">\n        <strong :title=\"r.targets.map(t=>t.name).join(', ')\">{{targetLabel(r.targets)}}</strong>\n        <template v-if=\"ui.editId===r.id && r.status!=='working'\">\n          <textarea v-model=\"ui.editText\" maxlength=\"4096\" rows=\"3\" @keydown.stop></textarea>\n          <button @click=\"instructionAction('edit',r)\">Save as pending</button>\n          <button @click=\"ui.editId=''\">Cancel</button>\n        </template>\n        <template v-else>\n          <div>{{r.text}}</div>\n          <div class=\"lite-warning\" v-if=\"r.reason\">{{r.reason}}</div>\n          <div v-if=\"r.status==='interrupted'\" class=\"lite-warning\">Check the model before retrying.</div>\n          <button v-if=\"r.status==='working'\" @click=\"instructionAction('interrupt',r)\">Release for review</button>\n          <div v-else class=\"lite-controls\">\n            <button v-if=\"r.status==='interrupted'\" @click=\"instructionAction('done',r)\">Mark complete</button>\n            <button v-if=\"r.status!=='pending'\" @click=\"instructionAction('reopen',r)\">Reopen</button>\n            <button @click=\"ui.editText=r.text;ui.editId=r.id\">Edit</button>\n            <button v-if=\"r.status==='pending'\" @click=\"instructionAction('retarget',r)\">Use current selection</button>\n            <button @click=\"instructionAction('duplicate',r)\">Duplicate</button>\n            <button v-if=\"r.status!=='archived'\" @click=\"instructionAction('archive',r)\">Archive</button>\n            <button @click=\"instructionAction('delete',r)\">Delete</button>\n          </div>\n        </template>\n      </div>\n    </details>\n  </section>\n  <section>\n    <div class=\"lite-row\">\n      <h4>References</h4>\n      <span class=\"lite-meta\"\n        >{{ui.scope==='session'?'Shared':'Project'}} ·\n        {{ui.pictures.length}}/8</span\n      >\n    </div>\n    <input\n      ref=\"picker\"\n      hidden\n      type=\"file\"\n      multiple\n      accept=\"image/png\"\n      @change=\"attach\"\n    />\n    <div class=\"lite-pictures\">\n      <div v-for=\"pic in ui.pictures\" :key=\"pic.uuid\">\n        <img\n          :src=\"'data:image/png;base64,'+pic.data\"\n          @click=\"showPictures([pic])\"\n          title=\"Enlarge\"\n        />\n        <input\n          type=\"text\"\n          v-model.trim=\"pic.name\"\n          maxlength=\"60\"\n          aria-label=\"Reference label\"\n        />\n        <div class=\"lite-controls\">\n          <button @click=\"choose(pic)\">Replace</button\n          ><button @click=\"removePicture(pic)\">Remove</button>\n        </div>\n      </div>\n    </div>\n    <button class=\"lite-drop\" @click=\"choose(null)\">\n      {{ui.pictures.length?'Add PNG':'Drop PNGs or choose files'}}\n    </button>\n  </section>\n  <section v-if=\"ui.managed\">\n    <div class=\"lite-controls\">\n      <button @click=\"ui.historyOpen?ui.historyOpen=false:action('history')\">\n        {{ui.historyOpen?'Hide history':'Revision history'}}\n      </button>\n      <button @click=\"action('snapshot')\" :disabled=\"!ui.online\">\n        Snapshot\n      </button>\n    </div>\n    <div v-if=\"ui.historyOpen\">\n      <div class=\"lite-meta\" v-if=\"ui.compare.length\">\n        Select a second preview to compare.\n      </div>\n      <div v-for=\"(item,i) in ui.history\" :key=\"item.time+i\" class=\"lite-card\">\n        <img\n          v-if=\"item.preview\"\n          :src=\"'data:image/png;base64,'+item.preview\"\n          @click=\"showPictures([item])\"\n          title=\"Enlarge\"\n        />\n        <div class=\"lite-row\">\n          <b>{{item.category}}</b\n          ><span :title=\"item.time\">{{relative(item.time)}}</span>\n        </div>\n        <div>{{item.client}}</div>\n        <div v-if=\"item.counts\" class=\"lite-meta\">\n          {{item.counts.elements}} parts · {{item.counts.textures}} textures\n        </div>\n        <div class=\"lite-controls\">\n          <button @click=\"action('recover',i)\">Open copy</button\n          ><button\n            v-if=\"item.preview\"\n            @click=\"compare(item)\"\n            :class=\"{on:ui.compare.includes(item)}\"\n          >\n            Compare</button\n          ><button @click=\"action('export',i)\">Export</button>\n        </div>\n      </div>\n    </div>\n  </section>\n  <section>\n    <div class=\"lite-row\">\n      <h4>Activity</h4>\n      <button v-if=\"ui.events.length\" @click=\"ui.events=[]\">Clear</button>\n    </div>\n    <div class=\"lite-meta\" v-if=\"!ui.events.length\">No requests yet</div>\n    <div class=\"lite-feed\">\n      <div v-for=\"event in ui.events\" :title=\"event.who\" class=\"lite-row\">\n        <span :class=\"{'lite-warning':event.error}\">{{event.title}}</span\n        ><small>{{relative(event.time)}}</small>\n      </div>\n    </div>\n  </section>\n  <details>\n    <summary>Settings · {{ui.roots.length}} allowed folders</summary>\n    <button @click=\"action('folder')\">Allow folder</button>\n    <div v-for=\"(root,i) in ui.roots\" class=\"lite-card\">\n      {{root}} <button @click=\"action('remove',i)\">Remove</button>\n    </div>\n    <div>Lite 0.2.1 · Port {{ui.port}}</div>\n    <input\n      v-if=\"!ui.enabled\"\n      type=\"number\"\n      min=\"1024\"\n      max=\"65535\"\n      v-model.number=\"ui.port\"\n    />\n  </details>\n  <button @click=\"action('connection')\">\n    {{ui.enabled?'Disconnect':'Connect'}}\n  </button>\n</div>",
+      template: "<div class=\"lite-dashboard\" @dragover.prevent @drop.prevent=\"attach\">\n  <div class=\"lite-row\">\n    <strong\n      ><i class=\"lite-dot\" :class=\"{live:ui.online}\"></i>{{ui.status}}</strong\n    >\n    <span class=\"lite-tag\" :class=\"{working:ui.busy}\"\n      >{{ui.busy || (ui.online?'Idle':'Offline')}}</span\n    >\n  </div>\n  <details>\n    <summary>{{sessionSummary}} · {{relative(ui.last)}}</summary>\n    <div v-for=\"c in ui.sessions\" :key=\"c.id\" class=\"lite-card\">\n      <b>{{c.name}}</b> {{c.version}} · {{c.id.slice(0,6)}}\n      <div>{{modelText(c)}}</div>\n      <input\n        v-if=\"!c.model\"\n        type=\"text\"\n        maxlength=\"60\"\n        placeholder=\"Optional model label\"\n        :value=\"ui.aliases[c.id] || c.alias\"\n        @change=\"$set(ui.aliases,c.id,$event.target.value.trim())\"\n      />\n      <button @click=\"sessionAccess(c)\">\n        {{ui.blocked.includes(c.id)?'Allow session':'Block session'}}\n      </button>\n    </div>\n  </details>\n  <div v-if=\"active\" class=\"lite-grid\">\n    <span>Client</span\n    ><b\n      >{{active.name}} {{active.version}}\n      {{ui.blocked.includes(active.id)?'(blocked)':''}}</b\n    >\n    <span>Model</span><b>{{modelText(active)}}</b>\n  </div>\n  <p class=\"lite-warning\" v-if=\"ui.error\">{{ui.error}}</p>\n  <p v-if=\"ui.notice\">{{ui.notice}}</p>\n  <section>\n    <h4>Active project</h4>\n    <strong>{{ui.project}}</strong>\n    <div class=\"lite-meta\">{{ui.stats.join(' · ')}}</div>\n    <template v-if=\"ui.managed\">\n      <div class=\"lite-row lite-meta\">\n        <span :title=\"ui.updated\">{{relative(ui.updated)}}</span\n        ><code>{{ui.revision}}</code>\n      </div>\n      <div v-if=\"ui.dirty\" class=\"lite-warning\">Local edits</div>\n      <div class=\"lite-controls\">\n        <button\n          :class=\"{on:ui.watch}\"\n          :aria-pressed=\"ui.watch\"\n          @click=\"action('watch')\"\n        >\n          Auto refresh {{ui.watch?'on':'off'}}\n        </button>\n        <button :disabled=\"!ui.online\" @click=\"action('refresh')\">\n          Refresh\n        </button>\n        <button v-if=\"ui.watch||ui.paused\" @click=\"action('pause')\">\n          {{ui.paused?'Resume':'Pause'}}\n        </button>\n      </div>\n      <p v-if=\"ui.issue\" class=\"lite-warning\">{{ui.issue}}</p>\n      <details :open=\"ui.issue==='conflict'\" v-if=\"ui.issue||ui.dirty\">\n        <summary>Resolve changes</summary>\n        <div class=\"lite-controls\">\n          <button @click=\"ui.paused || action('pause')\">Keep my edits</button\n          ><button @click=\"action('incoming')\">Open incoming copy</button\n          ><button @click=\"action('reload')\">Back up and reload</button>\n        </div>\n      </details>\n    </template>\n    <div v-else class=\"lite-meta\">\n      Open through Lite to enable sync and history.\n    </div>\n  </section>\n  <section v-if=\"ui.managed || ui.protection.length\">\n    <h4>AI protection ({{ui.protection.length}})</h4>\n    <div class=\"lite-meta\">Geometry and hierarchy only. Includes descendants.</div>\n    <div class=\"lite-controls\">\n      <button v-if=\"ui.managed\" @click=\"changeProtection('protect')\">Protect selection</button>\n      <button v-if=\"ui.protection.length\" @click=\"changeProtection('unlock')\">Unlock selection</button>\n      <button v-if=\"ui.protection.length\" @click=\"changeProtection('all')\">Unlock all</button>\n    </div>\n    <div v-for=\"part in ui.protection\" :key=\"part.uuid\" class=\"lite-row\">\n      <span :title=\"part.uuid\">{{part.name}}</span>\n      <button @click=\"changeProtection('unlock',part.uuid)\">Unlock</button>\n    </div>\n  </section>\n  <section v-if=\"ui.managed\">\n    <h4>Select &amp; Instruct</h4>\n    <div class=\"lite-meta\">{{ui.selectionLabel}}</div>\n    <textarea v-model=\"ui.draft\" maxlength=\"4096\" rows=\"2\" placeholder=\"Describe the change to this selection\" @keydown.stop></textarea>\n    <div class=\"lite-controls\">\n      <button :disabled=\"!ui.draft.trim()\" @click=\"instructionAction('add')\">Add instruction</button>\n      <button v-if=\"instructionGroups.some(g=>g.status==='pending')\" @click=\"instructionAction('copy')\">Copy AI prompt</button>\n    </div>\n    <p v-if=\"ui.instructionError\" class=\"lite-warning\">{{ui.instructionError}}</p>\n    <details v-for=\"g in instructionGroups\" :key=\"g.status\" :open=\"!['completed','archived'].includes(g.status)\">\n      <summary>{{g.label}} ({{g.items.length}})</summary>\n      <div class=\"lite-card\" v-for=\"r in g.items\" :key=\"r.id\">\n        <strong :title=\"r.targets.map(t=>t.name).join(', ')\">{{targetLabel(r.targets)}}</strong>\n        <template v-if=\"ui.editId===r.id && r.status!=='working'\">\n          <textarea v-model=\"ui.editText\" maxlength=\"4096\" rows=\"3\" @keydown.stop></textarea>\n          <button @click=\"instructionAction('edit',r)\">Save as pending</button>\n          <button @click=\"ui.editId=''\">Cancel</button>\n        </template>\n        <template v-else>\n          <div>{{r.text}}</div>\n          <div class=\"lite-warning\" v-if=\"r.reason\">{{r.reason}}</div>\n          <div v-if=\"r.status==='interrupted'\" class=\"lite-warning\">Check the model before retrying.</div>\n          <button v-if=\"r.status==='working'\" @click=\"instructionAction('interrupt',r)\">Release for review</button>\n          <div v-else class=\"lite-controls\">\n            <button v-if=\"r.status==='interrupted'\" @click=\"instructionAction('done',r)\">Mark complete</button>\n            <button v-if=\"r.status!=='pending'\" @click=\"instructionAction('reopen',r)\">Reopen</button>\n            <button @click=\"ui.editText=r.text;ui.editId=r.id\">Edit</button>\n            <button v-if=\"r.status==='pending'\" @click=\"instructionAction('retarget',r)\">Use current selection</button>\n            <button @click=\"instructionAction('duplicate',r)\">Duplicate</button>\n            <button v-if=\"r.status!=='archived'\" @click=\"instructionAction('archive',r)\">Archive</button>\n            <button @click=\"instructionAction('delete',r)\">Delete</button>\n          </div>\n        </template>\n      </div>\n    </details>\n  </section>\n  <section>\n    <div class=\"lite-row\">\n      <h4>References</h4>\n      <span class=\"lite-meta\"\n        >{{ui.scope==='session'?'Shared':'Project'}} ·\n        {{ui.pictures.length}}/8</span\n      >\n    </div>\n    <input\n      ref=\"picker\"\n      hidden\n      type=\"file\"\n      multiple\n      accept=\"image/png\"\n      @change=\"attach\"\n    />\n    <div class=\"lite-pictures\">\n      <div v-for=\"pic in ui.pictures\" :key=\"pic.uuid\">\n        <img\n          :src=\"'data:image/png;base64,'+pic.data\"\n          @click=\"showPictures([pic])\"\n          title=\"Enlarge\"\n        />\n        <input\n          type=\"text\"\n          v-model.trim=\"pic.name\"\n          maxlength=\"60\"\n          aria-label=\"Reference label\"\n        />\n        <div class=\"lite-controls\">\n          <button @click=\"choose(pic)\">Replace</button\n          ><button @click=\"removePicture(pic)\">Remove</button>\n        </div>\n      </div>\n    </div>\n    <button class=\"lite-drop\" @click=\"choose(null)\">\n      {{ui.pictures.length?'Add PNG':'Drop PNGs or choose files'}}\n    </button>\n  </section>\n  <section v-if=\"ui.managed\">\n    <div class=\"lite-controls\">\n      <button @click=\"ui.historyOpen?ui.historyOpen=false:action('history')\">\n        {{ui.historyOpen?'Hide history':'Revision history'}}\n      </button>\n      <button @click=\"action('snapshot')\" :disabled=\"!ui.online\">\n        Snapshot\n      </button>\n    </div>\n    <div v-if=\"ui.historyOpen\">\n      <div class=\"lite-meta\" v-if=\"ui.compare.length\">\n        Select a second preview to compare.\n      </div>\n      <div v-for=\"(item,i) in ui.history\" :key=\"item.time+i\" class=\"lite-card\">\n        <img\n          v-if=\"item.preview\"\n          :src=\"'data:image/png;base64,'+item.preview\"\n          @click=\"showPictures([item])\"\n          title=\"Enlarge\"\n        />\n        <div class=\"lite-row\">\n          <b>{{item.category}}</b\n          ><span :title=\"item.time\">{{relative(item.time)}}</span>\n        </div>\n        <div>{{item.client}}</div>\n        <div v-if=\"item.counts\" class=\"lite-meta\">\n          {{item.counts.elements}} parts · {{item.counts.textures}} textures\n        </div>\n        <div class=\"lite-controls\">\n          <button @click=\"action('recover',i)\">Open copy</button\n          ><button\n            v-if=\"item.preview\"\n            @click=\"compare(item)\"\n            :class=\"{on:ui.compare.includes(item)}\"\n          >\n            Compare</button\n          ><button @click=\"action('export',i)\">Export</button>\n        </div>\n      </div>\n    </div>\n  </section>\n  <section>\n    <div class=\"lite-row\">\n      <h4>Activity</h4>\n      <button v-if=\"ui.events.length\" @click=\"ui.events=[]\">Clear</button>\n    </div>\n    <div class=\"lite-meta\" v-if=\"!ui.events.length\">No requests yet</div>\n    <div class=\"lite-feed\">\n      <div v-for=\"event in ui.events\" :title=\"event.who\" class=\"lite-row\">\n        <span :class=\"{'lite-warning':event.error}\">{{event.title}}</span\n        ><small>{{relative(event.time)}}</small>\n      </div>\n    </div>\n  </section>\n  <details>\n    <summary>Settings · {{ui.roots.length}} allowed folders</summary>\n    <button @click=\"action('folder')\">Allow folder</button>\n    <div v-for=\"(root,i) in ui.roots\" class=\"lite-card\">\n      {{root}} <button @click=\"action('remove',i)\">Remove</button>\n    </div>\n    <div>Lite 0.2.1 · Port {{ui.port}}</div>\n    <input\n      v-if=\"!ui.enabled\"\n      type=\"number\"\n      min=\"1024\"\n      max=\"65535\"\n      v-model.number=\"ui.port\"\n    />\n  </details>\n  <button @click=\"action('connection')\">\n    {{ui.enabled?'Disconnect':'Connect'}}\n  </button>\n</div>",
     },
   })
 }
@@ -1867,11 +2006,13 @@ Plugin.register('blocksmith_lite', {
   variant: 'desktop',
   onload() {
     panel = makePanel()
+    installProtectionActions()
     connect()
     timer = setInterval(tick, 450)
   },
   onunload() {
     stop()
+    for (const item of protectionActions.splice(0)) item.delete()
     clearInterval(timer)
     panel?.delete()
     styles?.delete()

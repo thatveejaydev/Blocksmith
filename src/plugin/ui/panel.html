@@ -74,6 +74,19 @@
       Open through Lite to enable sync and history.
     </div>
   </section>
+  <section v-if="ui.managed || ui.protection.length">
+    <h4>AI protection ({{ui.protection.length}})</h4>
+    <div class="lite-meta">Geometry and hierarchy only. Includes descendants.</div>
+    <div class="lite-controls">
+      <button v-if="ui.managed" @click="changeProtection('protect')">Protect selection</button>
+      <button v-if="ui.protection.length" @click="changeProtection('unlock')">Unlock selection</button>
+      <button v-if="ui.protection.length" @click="changeProtection('all')">Unlock all</button>
+    </div>
+    <div v-for="part in ui.protection" :key="part.uuid" class="lite-row">
+      <span :title="part.uuid">{{part.name}}</span>
+      <button @click="changeProtection('unlock',part.uuid)">Unlock</button>
+    </div>
+  </section>
   <section v-if="ui.managed">
     <h4>Select &amp; Instruct</h4>
     <div class="lite-meta">{{ui.selectionLabel}}</div>

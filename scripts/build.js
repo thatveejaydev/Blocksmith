@@ -4,6 +4,7 @@ const code = [
   'editor',
   'render',
   'instructions',
+  'protection',
   'dashboard',
   'ui/panel',
   'bridge',

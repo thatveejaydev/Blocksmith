@@ -578,7 +578,9 @@ function makePluginEnv() {
     fs.readFileSync('src/plugin/editor.js', 'utf8') +
     '\n' +
     fs.readFileSync('src/plugin/render.js', 'utf8') +
-    '\n;globalThis.__exports = { unique, geometryBounds, render, inspect, diagnostics, dispatch, docs };'
+    '\n' +
+    fs.readFileSync('src/plugin/protection.js', 'utf8') +
+    '\n;globalThis.__exports = { unique, geometryBounds, render, inspect, diagnostics, dispatch, docs, changeProtection, loadProtection, checkProtection, fingerprint };'
   vm.runInNewContext(src, env)
   return env
 }
@@ -835,6 +837,100 @@ test('plugin bounds, ambiguous target, render framing, texture pixels, reference
   })
   assert.equal(page2.issues.length, 2)
   assert.ok(page2.cursor)
+})
+
+test('geometry locks survive reopen, isolate branches and reject staged refresh before acceptance', async () => {
+  const env = makePluginEnv()
+  const {
+    docs,
+    changeProtection,
+    loadProtection,
+    checkProtection,
+    dispatch,
+    fingerprint,
+  } = env.__exports
+  const storage = new Map()
+  env.localStorage = {
+    getItem: (k) => storage.get(k),
+    setItem: (k, v) => storage.set(k, v),
+  }
+  env.Format = env.Project.format
+  env.ui = {}
+  const tab = env.Project
+  const rig = { uuid: 'rig', name: 'rig', parent: 'root', rotation: [0, 0, 0] }
+  const head = { uuid: 'head', name: 'Head', parent: rig, children: [] }
+  const eye = { uuid: 'eye', name: 'Eye', parent: head, from: [0, 0, 0] }
+  const tail = { uuid: 'tail', name: 'Tail', parent: rig }
+  head.children.push(eye)
+  rig.children = [head, tail]
+  env.Group.all = [rig, head]
+  env.Group.multi_selected = [head]
+  env.Outliner.elements = [eye, tail]
+  env.Outliner.selected = [eye]
+  const d = {
+    tab,
+    source: tab.save_path,
+    handle: 'h',
+    baseline: fingerprint(),
+    watch: true,
+  }
+  docs.set('h', d)
+  changeProtection('protect')
+  assert.equal(env.ui.error, '')
+  const roots = loadProtection(d.source)
+  assert.equal(roots.length, 1)
+  assert.equal(loadProtection('/other').length, 0)
+  const info = await dispatch('bb_inspect', {})
+  assert.equal(info.protectedGeometry[0].uuid, 'head')
+  assert.equal(info.protectedGeometry[0].digest, undefined)
+  tail.name = 'new tail'
+  eye.uv_offset = [2, 1]
+  checkProtection(roots)
+  const blocked = () =>
+    assert.throws(() => checkProtection(roots), { code: 'protected_elements' })
+  rig.rotation[0] = 10
+  blocked()
+  rig.rotation[0] = 0
+  head.children = []
+  blocked()
+  head.children = [eye]
+  env.Group.all = [rig]
+  blocked()
+  env.Group.all = [rig, head]
+  env.stable = async (source) => ({
+    source,
+    digest: 'new',
+    data: JSON.stringify({
+      meta: { model_format: 'free' },
+      elements: [{ uuid: 'eye' }, { uuid: 'tail' }],
+    }),
+  })
+  let closed = false
+  tab.select = () => {
+    env.Project = tab
+    eye.from = [0, 0, 0]
+    return true
+  }
+  env.Codecs.project.load = () => {
+    env.Project = {
+      saved: true,
+      close() {
+        closed = true
+      },
+    }
+    eye.from = [1, 0, 0]
+  }
+  env.io = async () => assert.fail('must reject before accepting history')
+  await assert.rejects(dispatch('bb_refresh', {}), {
+    code: 'protected_elements',
+  })
+  assert.equal(closed, true)
+  assert.equal(d.paused, true)
+  assert.equal(d.tab, tab)
+  assert.equal(env.Project, tab)
+  checkProtection(roots)
+  changeProtection('unlock', 'head')
+  assert.equal(loadProtection(d.source).length, 0)
 })
 
 test('manual instruction queue isolates projects, claims batches and never auto-retries', async () => {
