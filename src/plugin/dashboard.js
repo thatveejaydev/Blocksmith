@@ -46,6 +46,7 @@ const blocked = new Set(),
   refs = new Map()
 const verbs = {
   bb_instructions: 'Checking instructions',
+  bb_create: 'Creating project',
   bb_open: 'Opening project',
   bb_refresh: 'Checking files',
   bb_inspect: 'Inspecting project',
@@ -55,6 +56,7 @@ const verbs = {
 }
 const outcomes = {
   bb_instructions: 'Accessed instructions',
+  bb_create: 'Project created',
   bb_open: 'Project opened',
   bb_refresh: 'Project refreshed',
   bb_inspect: 'Inspected project',

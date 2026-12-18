@@ -23,8 +23,16 @@ export const tools = {
     'Connection, active project working directory (workspace) and tabs.',
     {},
   ],
+  bb_create: [
+    'Start each new model here. Creates and opens Name/Name.bbmodel. Edit the returned path in place and refresh. Use the returned folders for supporting files.',
+    {
+      name: z.string().min(1).max(100),
+      format: z.enum(['free', 'bedrock']).optional(),
+      watch,
+    },
+  ],
   bb_open: [
-    'Open or refresh an absolute .bbmodel path, or focus a handle.',
+    'Open or refresh an existing absolute .bbmodel path, or focus a handle. Use bb_create for new models.',
     { path: str.optional(), project, watch },
   ],
   bb_refresh: [

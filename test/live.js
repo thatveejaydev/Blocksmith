@@ -377,5 +377,17 @@ for (const source of process.argv.slice(2)) {
     'ms',
   )
 }
+const jeep = await call('create', { name: 'Jeep' })
+assert.equal(
+  jeep.path,
+  path.join(fs.realpathSync(root), 'Jeep', 'Jeep.bbmodel'),
+)
+assert.equal((await call('status')).workspace, jeep.workspace)
+await call('create', { name: 'Jeep' }, 'already_exists')
+const truck = await call('create', { name: 'Truck', format: 'bedrock' })
+assert.equal(truck.format, 'bedrock')
+assert.equal(truck.workspace, path.join(fs.realpathSync(root), 'Truck'))
+await call('open', { path: jeep.path }, 'blocked_path')
+console.log('dedicated model folders passed')
 await c.close()
 process.exit()

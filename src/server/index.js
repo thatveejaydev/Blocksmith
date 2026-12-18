@@ -272,7 +272,7 @@ const server = new Server(
   {
     capabilities: { tools: {} },
     instructions:
-      'Access local Blockbench projects, rendering and export. Assets can be authored with any tools.',
+      'Start new models with bb_create. Keep one current .bbmodel at the returned path, edit it in place and call bb_refresh after each update. Blocksmith keeps accepted revisions in history. Use textures/, renders/, exports/ and scripts/ for supporting files. Use bb_open for existing projects.',
   },
 )
 server.oninitialized = () => updateIdentity()

@@ -345,6 +345,64 @@ function publish(
   return { path: p, bytes: b.length, sha256: hash(b), dryRun: dry }
 }
 
+function createModel(folder, name, format = 'free') {
+  if (!folder) fail('blocked_path', 'Choose a working directory first')
+  if (
+    typeof name !== 'string' ||
+    !name ||
+    name.length > 100 ||
+    name.trim() !== name ||
+    /[<>:"/\\|?*\x00-\x1f]|\.$|\.bbmodel$/i.test(name) ||
+    /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(name) ||
+    !['free', 'bedrock'].includes(format)
+  )
+    fail('invalid_arguments', 'Use a plain model name without a file extension')
+  const workspace = checkPath(folder, path.join(folder, name), true)
+  try {
+    fs.mkdirSync(workspace)
+  } catch (e) {
+    if (e.code === 'EEXIST')
+      fail(
+        'already_exists',
+        'Folder already exists. Open the existing model or choose another name.',
+      )
+    throw e
+  }
+  const folders = {}
+  try {
+    for (const key of ['textures', 'renders', 'exports', 'scripts']) {
+      const dir = checkPath(workspace, path.join(workspace, key), true)
+      fs.mkdirSync(dir)
+      folders[key] = dir
+    }
+    const source = checkPath(
+      workspace,
+      path.join(workspace, name + '.bbmodel'),
+      true,
+    )
+    fs.writeFileSync(
+      source,
+      JSON.stringify({
+        meta: { format_version: '5.0', model_format: format, box_uv: false },
+        name,
+        elements: [],
+        outliner: [],
+        textures: [],
+      }),
+      { flag: 'wx' },
+    )
+    return { workspace, path: source, folders }
+  } catch (e) {
+    // Only remove empty directories created by this request.
+    for (const dir of [...Object.values(folders), workspace]) {
+      try {
+        fs.rmdirSync(dir)
+      } catch {}
+    }
+    throw e
+  }
+}
+
 function resolveDirectory(allowed) {
   if (allowed?.length !== 1) return null
   try {
@@ -361,6 +419,8 @@ export async function fileRequest({ op, args, allowed, protectedPaths }) {
   const checked = (p, output) => checkPath(folder, p, output)
   const [p, data, category] = args
   switch (op) {
+    case 'create':
+      return createModel(folder, p, data)
     case 'workspaces':
       if (folder) {
         try {

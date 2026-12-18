@@ -75,10 +75,12 @@ function png(b) {
 
 const requests = new Map()
 function io(op, ...args) {
+  return ioAt(workingDirectory(), op, ...args)
+}
+function ioAt(folder, op, ...args) {
   checkpoint()
   if (!online) fail('disconnected')
   const request = id()
-  const folder = workingDirectory()
   return new Promise((resolve, reject) => {
     const timer = setTimeout(() => {
       requests.delete(request)
@@ -276,6 +278,7 @@ function audit(d) {
 function summary(d) {
   return {
     project: d.handle,
+    path: d.source,
     tab: d.tab.uuid,
     name: d.tab.name,
     revision: d.revision,
@@ -400,7 +403,7 @@ async function stage(data, source, copy = false, assertReady = () => {}) {
     throw e
   }
 }
-async function sync(d, a, source = d?.source, backup = false) {
+async function sync(d, a, source = d?.source, backup = false, created = null) {
   const automatic = a.automatic
   const ensureRunning = () => {
     checkpoint()
@@ -410,7 +413,9 @@ async function sync(d, a, source = d?.source, backup = false) {
   if (d) guard(d, a)
   const active = Project,
     previous = d?.revision
-  const c = await stable(source)
+  const c = created
+    ? await ioAt(created.workspace, 'stable', source)
+    : await stable(source)
   checkpoint()
   if (Project !== active) fail('busy')
   let state
@@ -567,6 +572,26 @@ async function dispatch(name, a) {
   if (name === 'bb_inspect' && a.section === 'reference') return reference(a)
   let d = a.project ? docs.get(a.project) : current()
   if (a.project && !d) fail('unknown_project')
+  if (name === 'bb_create') {
+    const active = Project
+    const workspace = workingDirectory()
+    // Only creation can use the parent previously chosen for this model.
+    const parent =
+      d?.creationRoot && path.dirname(d.source) === workspace
+        ? d.creationRoot
+        : workspace
+    const created = await ioAt(parent, 'create', a.name, a.format || 'free')
+    try {
+      if (active !== Project || workspace !== workingDirectory()) fail('busy')
+      const opened = await sync(null, a, created.path, false, created)
+      docs.get(opened.project).creationRoot = parent
+      return { ...opened, ...created }
+    } catch (e) {
+      e.message =
+        'Created ' + created.path + ' but could not open it. ' + e.message
+      throw e
+    }
+  }
   if (name === 'bb_open') {
     if (!!a.project === !!a.path)
       fail('invalid_arguments', 'Specify path or project')
@@ -1453,6 +1478,7 @@ const blocked = new Set(),
   refs = new Map()
 const verbs = {
   bb_instructions: 'Checking instructions',
+  bb_create: 'Creating project',
   bb_open: 'Opening project',
   bb_refresh: 'Checking files',
   bb_inspect: 'Inspecting project',
@@ -1462,6 +1488,7 @@ const verbs = {
 }
 const outcomes = {
   bb_instructions: 'Accessed instructions',
+  bb_create: 'Project created',
   bb_open: 'Project opened',
   bb_refresh: 'Project refreshed',
   bb_inspect: 'Inspected project',

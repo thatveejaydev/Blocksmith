@@ -17,6 +17,38 @@ const io = (op, ...args) =>
   fileRequest({ op, args, allowed: [root], protectedPaths: [file] })
 const model = { meta: { model_format: 'free' }, elements: [] }
 fs.writeFileSync(file, JSON.stringify(model))
+test('new models have one source and never reuse existing folders', async () => {
+  for (const name of [
+    '..',
+    '../escape',
+    'a/b',
+    'a\\b',
+    'C:bad',
+    'NUL',
+    'a.',
+    'a.bbmodel',
+  ])
+    await assert.rejects(io('create', name), { code: 'invalid_arguments' })
+  await assert.rejects(
+    fileRequest({ op: 'create', args: ['Jeep'], allowed: [] }),
+    { code: 'blocked_path' },
+  )
+  const created = await io('create', 'Jeep')
+  assert.equal(
+    created.path,
+    path.join(fs.realpathSync(root), 'Jeep', 'Jeep.bbmodel'),
+  )
+  assert.deepEqual(fs.readdirSync(created.workspace).sort(), [
+    'Jeep.bbmodel',
+    'exports',
+    'renders',
+    'scripts',
+    'textures',
+  ])
+  fs.writeFileSync(created.path, 'edited')
+  await assert.rejects(io('create', 'Jeep'), { code: 'already_exists' })
+  assert.equal(fs.readFileSync(created.path, 'utf8'), 'edited')
+})
 test('working directory follows tabs, first save and reopen', () => {
   const values = new Map([['blocksmith_roots', JSON.stringify([tmp])]])
   const env = {
@@ -114,6 +146,7 @@ test('real stdio discovery, offline status, invalid calls and unauthenticated pe
   t.after(() => c.close())
   const { tools } = await c.listTools()
   assert.deepEqual(tools.map((t) => t.name).sort(), [
+    'bb_create',
     'bb_export',
     'bb_inspect',
     'bb_instructions',

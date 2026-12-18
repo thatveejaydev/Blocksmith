@@ -72,10 +72,12 @@ function png(b) {
 
 const requests = new Map()
 function io(op, ...args) {
+  return ioAt(workingDirectory(), op, ...args)
+}
+function ioAt(folder, op, ...args) {
   checkpoint()
   if (!online) fail('disconnected')
   const request = id()
-  const folder = workingDirectory()
   return new Promise((resolve, reject) => {
     const timer = setTimeout(() => {
       requests.delete(request)

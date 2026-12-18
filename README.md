@@ -36,7 +36,9 @@ Each saved project defaults to the folder containing its model. **Change folder*
 
 For an unsaved tab, choose a folder and save the model inside it to keep that choice. With no tab open, choose a folder to open your first model through MCP. Previous global folder settings are ignored.
 
-Call bb_status before generating files. **workspace** is the active working directory after a local write check, or null if no writable directory is available. For a new model, create a dedicated subfolder there and keep its .bbmodel, linked PNGs, renders and exports together. Opening the model makes that subfolder its default working directory.
+Call bb_status before generating files. **workspace** is the active working directory after a local write check, or null if no writable directory is available. Choose a parent directory such as Models and call bb_create with a name such as Jeep. Blocksmith creates and opens Models/Jeep/Jeep.bbmodel and makes Models/Jeep the working directory. Creating another model from that managed tab places it alongside Jeep. After closing and reopening a model, check the working directory before creating another one.
+
+Use the returned **path** for every edit and call bb_refresh after writing. Keep one current .bbmodel and use Project → History for accepted revisions and manual snapshots. Put linked images in textures/, previews and frames in renders/, deliverables in exports/ and generation code in scripts/. External tools must follow these paths themselves. Blocksmith leaves existing files in place and refuses to reuse an existing folder.
 
 After upgrading, restart Blockbench and all clients sharing the Blocksmith server.
 
@@ -73,6 +75,7 @@ When a claiming session disconnects, check **Interrupted** before marking work c
 | Tool | Use |
 | --- | --- |
 | bb_status | Connection, active working directory, managed tabs, handles, revisions, watch and dirty status. Inactive tabs show their last audited state. |
+| bb_create | Supply a name without an extension, optional format (free or bedrock) and optional watch. Returns the opened project, source path, workspace and supporting folders. |
 | bb_open | Supply path or project. A known path checks disk again. Optional watch defaults off on first open. |
 | bb_refresh | Supply project and optionally revision or watch. Returns unchanged, applied or conflict. |
 | bb_instructions | On manual request, list pending entries on the active managed project. Use action `claim` with `ids` and the listed revision before editing. After verifying the result, send `complete` or `fail` with the returned `claim` token and the corresponding IDs. Include a reason for failures. |
