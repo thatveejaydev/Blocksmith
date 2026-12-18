@@ -180,7 +180,6 @@ Click **Disconnect** in the Blocksmith panel, remove `blocksmith` from your AI a
 ## Learn more
 
 - [Technical reference](docs/REFERENCE.md): working folders, sync and recovery, history storage, the reference board and tool details.
-- [AGENTS.md](AGENTS.md): guidelines for contributors and AI agents working on this repository.
 
 ## License
 
