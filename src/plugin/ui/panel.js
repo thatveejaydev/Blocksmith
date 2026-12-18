@@ -145,6 +145,8 @@ function makePanel() {
         const saved = localStorage.getItem('blocksmith_tab')
         return {
           ui,
+          purposeGroups: referencePurposeGroups,
+          pictureDraft: null,
           tab: ['Project', 'Activity'].includes(saved) ? saved : 'Instruct',
           drawer: '',
           menu: '',
@@ -214,6 +216,8 @@ function makePanel() {
       },
       watch: {
         'ui.handle'() {
+          this.$refs.pictureEditor?.close()
+          this.pictureDraft = null
           this.menu = ''
           this.showPast = false
         },
@@ -253,6 +257,36 @@ function makePanel() {
         compare,
         showPictures,
         removePicture,
+        editPicture(pic) {
+          this.pictureDraft = {
+            key: ui.scope, uuid: pic.uuid, name: pic.name, notes: pic.notes,
+            selected: pic.purposes.filter(p => referencePurposes.includes(p)),
+            custom: pic.purposes.filter(p => p !== 'General reference' &&
+              !referencePurposes.includes(p)).join(', '),
+            error: '', saving: false,
+          }
+          this.$refs.pictureEditor.showModal()
+          this.$nextTick(() => this.$refs.pictureName?.focus())
+        },
+        async savePicture() {
+          const draft = this.pictureDraft
+          if (!draft || draft.saving) return
+          const name = draft.name.trim()
+          const custom = draft.custom.split(',').map(p => p.trim()).filter(Boolean)
+          const purposes = [...new Set([...draft.selected, ...custom])]
+          if (!name) return draft.error = 'Enter a name.'
+          if (purposes.length > 24 || purposes.some(p => p.length > 60))
+            return draft.error = 'Use up to 24 purposes, each at most 60 characters.'
+          draft.saving = true
+          const saved = await updatePicture(draft.key, draft.uuid, {
+            name, notes: draft.notes.trim(),
+            purposes: purposes.length ? purposes : ['General reference'],
+          })
+          draft.saving = false
+          if (draft !== this.pictureDraft) return
+          if (saved) this.$refs.pictureEditor.close()
+          else draft.error = ui.error
+        },
         choose(pic) {
           ui.replacing = pic ? { key: ui.scope, id: pic.uuid } : null
           this.$refs.picker.click()

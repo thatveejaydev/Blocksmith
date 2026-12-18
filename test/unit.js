@@ -109,6 +109,32 @@ test('confines project and linked texture reads including junctions', async () =
     code: 'blocked_path',
   })
 })
+test('reference boards preserve metadata and reject stale changes and unsafe paths', async () => {
+  const { path: source, workspace } = await io('create', 'Board')
+  const board = (...args) => io('references', source, ...args)
+  assert.deepEqual(await board(), { list: [], version: null })
+  const row = {
+    uuid: crypto.randomUUID(),
+    name: 'Side',
+    purposes: ['Proportions', 'Head design'],
+    notes: 'Ignore wheels',
+  }
+  const data = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII='
+  const list = [{ ...row, data }]
+  const { version } = await board({ version: null, list })
+  assert.deepEqual(await board(), { version, list })
+  await assert.rejects(board({ version: null, list: [] }), { code: 'reference_conflict' })
+  await assert.rejects(board({ version, list: Array(9).fill(row) }), { code: 'invalid_references' })
+  const edited = { ...row, notes: 'Use wheels' }
+  await board({ version, list: [edited] })
+  assert.deepEqual((await board()).list, [{ ...edited, data }])
+  const manifest = path.join(workspace, 'references', 'model-Board', 'references.json')
+  fs.writeFileSync(manifest, JSON.stringify([{ ...row, file: '../outside.png' }]))
+  await assert.rejects(board(), { code: 'invalid_references' })
+  const other = await io('create', 'JunctionBoard')
+  fs.symlinkSync(tmp, path.join(other.workspace, 'references'), 'junction')
+  await assert.rejects(io('references', other.path), { code: 'blocked_path' })
+})
 test('content identity and publication protection', async () => {
   const a = await io('stable', file)
   assert.equal((await io('stable', file)).digest, a.digest)

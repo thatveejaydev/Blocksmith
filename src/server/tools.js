@@ -20,11 +20,11 @@ const view = z.enum([
 const size = z.int().min(32).max(2048).optional()
 export const tools = {
   bb_status: [
-    'Connection, active project working directory (workspace) and tabs.',
+    'Connection, workspace, tabs and referenceBoard with guidance and new or changed previews in previewIds order.',
     {},
   ],
   bb_create: [
-    'Start each new model here. Creates and opens Name/Name.bbmodel. Edit the returned path in place and refresh. Use the returned folders for supporting files.',
+    'Start each new model here. Creates and opens Name/Name.bbmodel and returns available reference guidance and previews. Edit the returned path in place and refresh. Use the returned folders for supporting files.',
     {
       name: z.string().min(1).max(100),
       format: z.enum(['free', 'bedrock']).optional(),
@@ -32,15 +32,15 @@ export const tools = {
     },
   ],
   bb_open: [
-    'Open or refresh an existing absolute .bbmodel path, or focus a handle. Use bb_create for new models.',
+    'Open or refresh an existing absolute .bbmodel path, or focus a handle. Includes reference guidance and new or changed previews. Use bb_create for new models.',
     { path: str.optional(), project, watch },
   ],
   bb_refresh: [
-    'Check registered source and PNGs for changes.',
+    'Check registered source and PNGs for changes. Includes reference guidance and new or changed previews.',
     { project: str, revision, watch },
   ],
   bb_inspect: [
-    'Read project data or diagnostics. Use pixels with reference or a targeted texture.',
+    'Read project data or diagnostics. Section reference lists image IDs, labels, purposes and notes. Request pixels by target ID for one reference or texture.',
     {
       project,
       revision,

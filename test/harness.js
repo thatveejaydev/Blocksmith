@@ -57,6 +57,16 @@ export async function launch() {
         }),
       )
     })
+  run.escape = async () => {
+    for (const type of ['keyDown', 'keyUp']) {
+      socket.send(JSON.stringify({
+        id: ++id,
+        method: 'Input.dispatchKeyEvent',
+        params: { type, key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 },
+      }))
+    }
+    await run('new Promise(resolve => requestAnimationFrame(() => resolve(true)))')
+  }
   // Capture only the Blocksmith panel in this disposable profile for layout checks.
   run.capturePanel = async () => {
     const clip = await run(

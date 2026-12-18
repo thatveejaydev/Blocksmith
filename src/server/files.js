@@ -345,6 +345,99 @@ function publish(
   return { path: p, bytes: b.length, sha256: hash(b), dryRun: dry }
 }
 
+// A board belongs to one source, even when several models share a folder.
+function referenceBoard(checked, source, change, protectedPaths) {
+  source = checked(source)
+  if (!/\.bbmodel$/i.test(source)) fail('invalid_arguments')
+  let dir = path.dirname(source)
+  for (const part of ['references', 'model-' + path.parse(source).name]) {
+    dir = checked(path.join(dir, part), true)
+    if (!fs.existsSync(dir)) {
+      if (!change) return { list: [], version: null }
+      fs.mkdirSync(dir)
+    }
+    if (!fs.statSync(dir).isDirectory()) fail('invalid_reference_folder')
+  }
+  const file = (name) => checked(path.join(dir, name), true)
+  const manifest = file('references.json')
+  const raw = fs.existsSync(manifest) ? read(manifest, 256 * 1024) : null
+  const version = raw && hash(raw)
+  if (change && change.version !== version)
+    fail(
+      'reference_conflict',
+      'References changed on disk. Reopen the model before editing.',
+    )
+  const previous = raw ? parseJson(raw, manifest) : []
+  if (!Array.isArray(previous) || previous.length > 8)
+    fail('invalid_references')
+  const rows = change ? change.list : previous
+  if (!Array.isArray(rows) || rows.length > 8) fail('invalid_references')
+  const ids = new Set()
+  const files = new Map()
+  const list = rows.map((row) => {
+    const { uuid, name, purposes, notes } = row
+    if (
+      !/^[0-9a-f-]{36}$/i.test(uuid) ||
+      ids.has(uuid) ||
+      typeof name !== 'string' ||
+      !name.trim() ||
+      name.length > 60 ||
+      !Array.isArray(purposes) ||
+      !purposes.length ||
+      purposes.length > 24 ||
+      purposes.some(
+        (p) => typeof p !== 'string' || !p.trim() || p.length > 60,
+      ) ||
+      typeof notes !== 'string' ||
+      notes.length > 1000
+    )
+      fail('invalid_references')
+    ids.add(uuid)
+    const incoming = change && row.data !== undefined
+    const saved = previous.find((p) => p.uuid === uuid)?.file
+    if (!incoming && !/^[a-f0-9]{64}\.png$/.test(saved))
+      fail('invalid_references')
+    const bytes = incoming
+      ? Buffer.from(row.data, 'base64')
+      : read(file(saved), 8388608)
+    if (bytes.length > 8388608) fail('invalid_png')
+    png(bytes)
+    const image = hash(bytes) + '.png'
+    if (!incoming && image !== saved) fail('invalid_reference_image')
+    files.set(image, bytes)
+    return {
+      uuid,
+      name,
+      purposes,
+      notes,
+      ...(change ? { file: image } : { data: bytes.toString('base64') }),
+    }
+  })
+  if (!change) return { list, version }
+  for (const [image, bytes] of files) {
+    const dest = file(image)
+    if (!fs.existsSync(dest)) atomic(dest, bytes)
+    else if (!read(dest, 8388608).equals(bytes)) fail('invalid_reference_image')
+  }
+  const data = Buffer.from(JSON.stringify(list, null, 2))
+  atomic(manifest, data, !!raw)
+  // Only prune unchanged board-owned images after the new manifest commits.
+  for (const row of previous) {
+    try {
+      if (!/^[a-f0-9]{64}\.png$/.test(row.file) || files.has(row.file)) continue
+      const old = file(row.file)
+      if (
+        !protectedPaths.some((p) => keyOf(p) === keyOf(old)) &&
+        hash(read(old, 8388608)) + '.png' === row.file
+      )
+        fs.unlinkSync(old)
+    } catch {
+      /* A cleanup failure must not undo a successful save. */
+    }
+  }
+  return { version: hash(data) }
+}
+
 function createModel(folder, name, format = 'free') {
   if (!folder) fail('blocked_path', 'Choose a working directory first')
   if (
@@ -419,6 +512,8 @@ export async function fileRequest({ op, args, allowed, protectedPaths }) {
   const checked = (p, output) => checkPath(folder, p, output)
   const [p, data, category] = args
   switch (op) {
+    case 'references':
+      return referenceBoard(checked, p, data, protectedPaths)
     case 'create':
       return createModel(folder, p, data)
     case 'workspaces':

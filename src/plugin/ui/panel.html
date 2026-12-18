@@ -349,25 +349,64 @@
         accept="image/png"
         @change="attach"
       />
+      <p v-if="ui.referenceIssue" class="blocksmith-warning">{{ui.referenceIssue}}</p>
       <div class="blocksmith-pictures">
-        <div v-for="pic in ui.pictures" :key="pic.uuid">
+        <div class="blocksmith-card" v-for="pic in ui.pictures" :key="pic.uuid">
           <img
             :src="'data:image/png;base64,'+pic.data"
             @click="showPictures([pic])"
             title="Enlarge"
           />
-          <input
-            type="text"
-            v-model.trim="pic.name"
-            maxlength="60"
-            aria-label="Reference label"
-          />
-          <div class="blocksmith-controls">
-            <button @click="choose(pic)">Replace</button
-            ><button @click="removePicture(pic)">Remove</button>
+          <div>
+            <strong>{{pic.name}}</strong>
+            <div class="blocksmith-tags">
+              <span v-for="purpose in pic.purposes" :key="purpose">{{purpose}}</span>
+            </div>
+            <div v-if="pic.notes" class="blocksmith-notes" :title="pic.notes">{{pic.notes}}</div>
+            <div class="blocksmith-controls">
+              <button @click="editPicture(pic)">Edit</button>
+              <button @click="choose(pic)">Replace</button>
+              <button @click="removePicture(pic)">Remove</button>
+            </div>
           </div>
         </div>
       </div>
+      <dialog ref="pictureEditor" class="blocksmith-zoom blocksmith-editor"
+        aria-label="Edit reference" @keydown.stop @close="pictureDraft=null">
+        <section v-if="pictureDraft">
+          <h4>Edit reference</h4>
+          <label>Name
+            <input ref="pictureName" v-model="pictureDraft.name" maxlength="60" type="text" />
+          </label>
+          <div class="blocksmith-row">
+            <strong>Purposes</strong>
+            <span class="blocksmith-meta">Select any that apply</span>
+          </div>
+          <div v-for="(options, group) in purposeGroups" :key="group"
+            role="group" :aria-label="group" class="blocksmith-purpose-group">
+            <strong>{{group}}</strong>
+            <div class="blocksmith-purposes">
+              <label v-for="purpose in options" :key="purpose">
+                <input type="checkbox" :value="purpose" v-model="pictureDraft.selected" />
+                {{purpose}}
+              </label>
+            </div>
+          </div>
+          <label>Custom purposes
+            <input type="text" v-model="pictureDraft.custom" placeholder="Head design, Armor details" />
+          </label>
+          <span class="blocksmith-meta">Separate custom purposes with commas. Leave all purposes blank for General reference.</span>
+          <label>Notes
+            <textarea v-model="pictureDraft.notes" maxlength="1000" rows="3"
+              placeholder="Use the body proportions. Ignore the wheels."></textarea>
+          </label>
+          <p v-if="pictureDraft.error" class="blocksmith-warning">{{pictureDraft.error}}</p>
+          <div class="blocksmith-controls">
+            <button class="on" :disabled="pictureDraft.saving" @click="savePicture">Save</button>
+            <button :disabled="pictureDraft.saving" @click="$refs.pictureEditor.close()">Cancel</button>
+          </div>
+        </section>
+      </dialog>
       <button class="blocksmith-drop" @click="choose(null)">
         {{ui.pictures.length?'Add PNG':'Drop PNGs or choose files'}}
       </button>

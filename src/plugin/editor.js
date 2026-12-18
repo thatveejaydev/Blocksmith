@@ -166,6 +166,7 @@ function summary(d) {
   return {
     project: d.handle,
     path: d.source,
+    ...(d.referenceIssue ? { referenceIssue: d.referenceIssue } : {}),
     tab: d.tab.uuid,
     name: d.tab.name,
     revision: d.revision,
@@ -395,6 +396,16 @@ async function sync(d, a, source = d?.source, backup = false, created = null) {
     })
     docs.set(d.handle, d)
     if (!active) pendingFolder = null
+    if (!previous) {
+      try {
+        const board = await io('references', d.source)
+        d.referenceVersion = board.version
+        if (board.list.length) refs.set(d.handle, board.list)
+      } catch (e) {
+        d.referenceIssue = 'Could not load references. ' + e.message
+      }
+      if (current() === d) updatePanel(d)
+    }
     return {
       ...summary(d),
       previous,

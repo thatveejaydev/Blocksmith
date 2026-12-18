@@ -38,6 +38,7 @@ const ui = {
   dirty: false,
   scope: 'session',
   pictures: [],
+  referenceIssue: '',
   aliases: {},
   blocked: [],
   replacing: null,
@@ -65,6 +66,8 @@ const outcomes = {
   bb_status: 'Checked status',
 }
 function updateSessions(list) {
+  for (const client of referenceDeliveries.keys())
+    if (!list.some((c) => c.id === client)) referenceDeliveries.delete(client)
   for (const owner of instructionOwners.keys())
     if (!list.some((c) => c.id === owner)) instructionOwners.delete(owner)
   ui.sessions = list
@@ -191,8 +194,12 @@ function updatePanel(d) {
   ui.dirty =
     !!Project &&
     (!Project.saved || Texture.all.some((t) => !t.saved) || !!d?.dirty)
-  ui.scope = handle && refs.has(handle) ? handle : 'session'
+  ui.referenceIssue = d?.referenceIssue || ''
+  ui.scope = handle && (refs.has(handle) || !refs.has('session')) ? handle : 'session'
   ui.pictures = refs.get(ui.scope) || []
+}
+function referenceMetadata({ uuid, name, purposes, notes }) {
+  return { id: uuid, label: name, purposes, notes }
 }
 function reference(a) {
   const d = a.project ? docs.get(a.project) : current()
@@ -207,9 +214,125 @@ function reference(a) {
     revision: d?.revision,
     scope,
     selected: item.uuid,
-    references: list.map(({ uuid, name }) => ({ id: uuid, label: name })),
+    references: list.map(referenceMetadata),
     images: a.pixels ? [item.data] : [],
   }
+}
+// A client sees each open project independently. Closed projects and replaced
+// pictures can be collected without retaining their full-resolution data.
+const referenceDeliveries = new Map()
+const referenceAssets = new WeakMap()
+async function referencePreview(pic) {
+  const image = new Image()
+  image.src = 'data:image/png;base64,' + pic.data
+  await image.decode()
+  const scale = Math.min(1, 384 / Math.max(image.naturalWidth, image.naturalHeight))
+  const canvas = document.createElement('canvas')
+  canvas.width = Math.max(1, Math.round(image.naturalWidth * scale))
+  canvas.height = Math.max(1, Math.round(image.naturalHeight * scale))
+  const ctx = canvas.getContext('2d')
+  ctx.imageSmoothingQuality = 'high'
+  ctx.drawImage(image, 0, 0, canvas.width, canvas.height)
+  return canvas.toDataURL('image/png').split(',')[1]
+}
+async function addReferenceContext(result, client) {
+  const d = docs.get(result.project || result.active)
+  const key = d || refs
+  const scope = d && refs.has(d.handle) ? d.handle : 'session'
+  const list = refs.get(scope) || []
+  let deliveries = referenceDeliveries.get(client)
+  const last = deliveries?.get(key)
+  if (!list.length && !last) return
+  const items = list.map(referenceMetadata)
+  const assets = list.map(pic => {
+    if (!referenceAssets.has(pic)) referenceAssets.set(pic, { digest: hash(pic.data) })
+    return referenceAssets.get(pic)
+  })
+  const version = hash(JSON.stringify([scope, items, assets.map(a => a.digest)]))
+  const board = {
+    scope, version, items,
+    state: !last ? 'initial' : last.version === version ? 'unchanged' : 'changed',
+    previewIds: [],
+  }
+  const sent = new Map()
+  const images = []
+  for (const [i, pic] of list.entries()) {
+    const asset = assets[i]
+    if (last?.sent.get(pic.uuid) !== asset.digest) {
+      try {
+        asset.preview ||= await referencePreview(pic)
+        images.push(asset.preview)
+        board.previewIds.push(pic.uuid)
+      } catch {
+        // A broken image should not turn an already committed open into a failure.
+        ;(board.unavailable ||= []).push(pic.uuid)
+        continue
+      }
+    }
+    sent.set(pic.uuid, asset.digest)
+  }
+  result.referenceBoard = board
+  result.images = images
+  if (context?.cancelled || !client || !online) return
+  if (!deliveries) referenceDeliveries.set(client, deliveries = new WeakMap())
+  deliveries.set(key, { version, sent })
+}
+const referencePurposeGroups = {
+  'Form and pose': [
+    'Overall silhouette', 'Proportions',
+    'Shape and geometry', 'Design details',
+    'Animation and pose',
+  ],
+  Appearance: [
+    'Color palette', 'Art style',
+    'Materials', 'Texture style',
+  ],
+  Views: [
+    'Front view', 'Back view',
+    'Left view', 'Right view',
+    'Top view', 'Bottom view',
+    'Front three-quarter view', 'Rear three-quarter view',
+    'Side view', 'Isometric view',
+  ],
+}
+const referencePurposes = Object.values(referencePurposeGroups).flat()
+async function changeReferences(key, modify) {
+  ui.error = ''
+  try {
+    await enqueue(async () => {
+      const d = current()
+      if (key !== 'session' && d?.handle !== key) fail('Active project changed')
+      const before = refs.get(key) || []
+      const list = [...before]
+      modify(list)
+      if (list.length > 8) fail('Maximum eight references per scope')
+      if (key !== 'session') {
+        if (d.referenceIssue) fail(d.referenceIssue)
+        const result = await io('references', d.source, {
+          version: d.referenceVersion,
+          // Metadata edits do not need to retransmit up to 64 MiB of PNGs.
+          list: list.map(({ data, ...row }) =>
+            before.some(p => p.uuid === row.uuid && p.data === data)
+              ? row : { ...row, data }),
+        })
+        d.referenceVersion = result.version
+      }
+      if (list.length) refs.set(key, list)
+      else refs.delete(key)
+      updatePanel(current())
+    }, { deadline: Date.now() + 30000 })
+    return true
+  } catch (e) {
+    ui.error = e.message
+    return false
+  }
+}
+function updatePicture(key, uuid, fields) {
+  return changeReferences(key, (list) => {
+    const index = list.findIndex((p) => p.uuid === uuid)
+    if (index < 0) fail('Reference removed')
+    list[index] = { ...list[index], ...fields }
+  })
 }
 async function attach(event) {
   const files = Array.from(
@@ -234,29 +357,24 @@ async function attach(event) {
       await image.decode()
       incoming.push({
         uuid: id(),
-        name: file.name.replace(/\.png$/i, '').slice(0, 60),
+        name: file.name.replace(/\.png$/i, '').slice(0, 60).trim() || 'Reference',
+        purposes: ['General reference'],
+        notes: '',
         data: image.src.split(',')[1],
       })
     }
     if (handle !== current()?.handle) fail('Active project changed')
-    const list = [...(refs.get(key) || [])]
-    if (replace) {
-      const item = list.find((i) => i.uuid === replace.id)
-      if (!item) fail('Reference removed')
-      item.data = incoming[0].data
-    } else list.push(...incoming)
-    if (list.length > 8) fail('Maximum eight references per scope')
-    refs.set(key, list)
-    updatePanel(current())
+    if (replace) return updatePicture(key, replace.id, { data: incoming[0].data })
+    return changeReferences(key, (list) => list.push(...incoming))
   } catch (e) {
     ui.error = e.message
   }
 }
 function removePicture(pic) {
-  const list = refs.get(ui.scope)?.filter((x) => x !== pic) || []
-  if (list.length) refs.set(ui.scope, list)
-  else refs.delete(ui.scope)
-  updatePanel(current())
+  return changeReferences(ui.scope, (list) => {
+    const index = list.findIndex((p) => p.uuid === pic.uuid)
+    if (index >= 0) list.splice(index, 1)
+  })
 }
 let viewer, styles
 function hideViewer() {

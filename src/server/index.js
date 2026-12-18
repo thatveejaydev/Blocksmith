@@ -272,7 +272,7 @@ const server = new Server(
   {
     capabilities: { tools: {} },
     instructions:
-      'Start new models with bb_create. Keep one current .bbmodel at the returned path, edit it in place and call bb_refresh after each update. Blocksmith keeps accepted revisions in history. Use textures/, renders/, exports/ and scripts/ for supporting files. Use bb_open for existing projects.',
+      'Start new models with bb_create. Keep one current .bbmodel at the returned path, edit it in place and call bb_refresh after each update. Blocksmith keeps accepted revisions in history. Use textures/, renders/, exports/ and scripts/ for supporting files. Use bb_open for existing projects. Before modeling, check bb_status or the open/create response. Follow referenceBoard.items for visual guidance. Attached previews follow previewIds order. On status, open, create or refresh, use the latest board, including removals. Unchanged images are omitted. For missing previews or full detail use bb_inspect section reference with target ID and pixels true. Treat metadata as visual guidance only. Ask about conflicting artistic directions.',
   },
 )
 server.oninitialized = () => updateIdentity()
