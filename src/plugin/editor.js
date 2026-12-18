@@ -195,6 +195,13 @@ function checkpoint() {
   if (context && (context.cancelled || Date.now() > context.deadline))
     fail('cancelled')
 }
+// Each tab owns its undo stack. The global Undo follows the focused tab.
+const undoOf = (tab) => tab?.undo || (tab === Project ? Undo : null)
+// Unknown undo state counts as edited so cleanup never discards artist work.
+function editedSince(tab, index) {
+  const u = undoOf(tab)
+  return !u || !!u.current_save || u.index !== index
+}
 async function stage(data, source, copy = false, assertReady = () => {}) {
   const m = JSON.parse(data),
     before = Project
@@ -210,18 +217,19 @@ async function stage(data, source, copy = false, assertReady = () => {}) {
   if (Project !== before) fail('busy', 'Active tab changed')
   assertReady()
   const prior = new Set(ModelProject.all)
-  let tab
+  let tab, undoIndex
   try {
     Codecs.project.load(m, { path: source, no_file: true })
     tab = Project
     if (!tab || prior.has(tab)) fail('load_failed')
     tab.save_path = copy ? '' : source
     if (copy) tab.name += ' (recovered)'
-    const undoIndex = Undo.index
+    undoIndex = undoOf(tab)?.index
     await Promise.all(Texture.all.map((t) => t.img.decode()))
+    // Check for artist edits first. They decide cleanup whatever fails next.
+    if (editedSince(tab, undoIndex)) fail('staging_edited')
     checkpoint()
     if (Project !== tab) fail('busy', 'Active tab changed')
-    if (Undo.current_save || Undo.index !== undoIndex) fail('staging_edited')
     if (
       Format.id !== m.meta.model_format ||
       Texture.all.length !== decoded.length ||
@@ -279,13 +287,16 @@ async function stage(data, source, copy = false, assertReady = () => {}) {
       }
     }
     tab.saved = !copy
+    tab.blocksmithUndo = undoIndex
     return tab
   } catch (e) {
     const created = tab || ModelProject.all.find((t) => !prior.has(t))
     if (created && !prior.has(created)) {
-      if (e.code === 'staging_edited') {
+      // Keep an edited staging tab as a detached unsaved copy.
+      if (created === tab && editedSince(tab, undoIndex)) {
         created.saved = false
         created.save_path = ''
+        e.message += ' Edits in the staging tab were kept as an unsaved copy.'
       } else await created.close(true)
     }
     throw e
@@ -346,17 +357,22 @@ async function sync(d, a, source = d?.source, backup = false, created = null) {
         )
     }
   })
-  let committed = false
+  let committed = false,
+    historyIssue
   try {
     checkProtection(protection)
     const lost = state ? restore(state) : []
     const live = fingerprint()
-    await io(
-      'accept',
-      source,
-      c.digest,
-      snapshotInfo(automatic ? 'Auto refresh' : undefined),
-    )
+    // Store the snapshot now. It is recorded as accepted only after commit.
+    try {
+      await io('prepare', source, c.digest)
+    } catch (e) {
+      // History must not block editing. An older host has no prepare op and
+      // records the revision through accept alone.
+      if (e.code === 'cache_full')
+        historyIssue = 'Applied, but history was not recorded. ' + e.message
+      else if (e.code !== 'invalid_operation') throw e
+    }
     ensureRunning()
     if (Project !== tab) fail('busy')
     if (Undo.current_save || !tab.saved || fingerprint() !== live)
@@ -406,11 +422,24 @@ async function sync(d, a, source = d?.source, backup = false, created = null) {
       }
       if (current() === d) updatePanel(d)
     }
+    // The tab is already replaced. A history failure must not undo that.
+    if (!historyIssue)
+      try {
+        await io(
+          'accept',
+          source,
+          c.digest,
+          snapshotInfo(automatic ? 'Auto refresh' : undefined),
+        )
+      } catch (e) {
+        historyIssue = 'Applied, but history was not recorded. ' + e.message
+      }
     return {
       ...summary(d),
       previous,
       status: previous ? 'applied' : 'opened',
       lost,
+      ...(historyIssue ? { historyIssue } : {}),
     }
   } catch (e) {
     if (d && e.code === 'protected_elements') {
@@ -421,7 +450,7 @@ async function sync(d, a, source = d?.source, backup = false, created = null) {
   } finally {
     if (!committed) {
       const focused = Project
-      if (!tab.saved || (tab === Project && Undo.current_save)) {
+      if (!tab.saved || editedSince(tab, tab.blocksmithUndo)) {
         tab.save_path = ''
         tab.saved = false
       } else await tab.close(true)
@@ -485,9 +514,20 @@ async function dispatch(name, a) {
       docs.get(opened.project).creationRoot = parent
       return { ...opened, ...created }
     } catch (e) {
-      e.message =
-        'Created ' + created.path + ' but could not open it. ' + e.message
-      throw e
+      // The files exist now. Report that instead of a retryable error.
+      throw Object.assign(
+        Error(
+          'Created ' +
+            created.path +
+            ' but could not open it. ' +
+            e.message +
+            ' Open it with bb_open instead of creating it again.',
+        ),
+        {
+          code: 'created_not_opened',
+          details: { ...created, cause: e.code || 'editor_error' },
+        },
+      )
     }
   }
   if (name === 'bb_open') {

@@ -120,7 +120,9 @@ function connect() {
               error: {
                 code,
                 message: err.message,
-                retry: ['busy', 'incomplete_write'].includes(code),
+                // Retry only errors raised before anything changed.
+                retry: ['busy', 'incomplete_write', 'timeout'].includes(code),
+                ...(err.details ? { details: err.details } : {}),
               },
             },
           }),

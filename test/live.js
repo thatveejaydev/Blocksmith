@@ -166,6 +166,13 @@ await allow(other)
 await run('Project.close(true)')
 await call('open', { project: opened.project })
 assert.equal((await call('status')).workspace, fs.realpathSync(root))
+// Staging cleanup reads each tab's own undo stack, even when unfocused.
+assert.ok(
+  await run(
+    "typeof Project.undo?.index==='number'&&Project.undo===Undo&&ModelProject.all.every(t=>typeof t.undo?.index==='number')",
+  ),
+  'tabs expose their own undo stack',
+)
 console.log('opened', opened.counts)
 const { project, revision } = opened
 assert.ok(project)

@@ -3,7 +3,6 @@ import path from 'node:path'
 import nodeCrypto from 'node:crypto'
 import os from 'node:os'
 const home = path.join(os.homedir(), '.blocksmith')
-const cache = path.join(home, 'history')
 const keyOf = (p) => (path.sep === '\\' ? p.toLowerCase() : p)
 const hash = (data) =>
   nodeCrypto.createHash('sha256').update(data).digest('hex')
@@ -260,37 +259,153 @@ async function stable(p, checked) {
     `File kept changing during read: ${path.basename(p)}`,
   )
 }
-function saveHistory(source, data, category, detail = {}) {
-  const dir = path.join(cache, hash(keyOf(source)))
+// History lives in one directory per source: an index plus content-addressed blobs.
+let cache = path.join(home, 'history')
+let cacheLimit = 512 * 1024 * 1024
+let cacheBytes = null
+const retention = { accepted: 20, incoming: 10 }
+// Blobs no index references are prepared but uncommitted, or left by a crash.
+const orphanAge = 60 * 60 * 1000
+export function configureHistory({ root, limit } = {}) {
+  if (root) cache = root
+  if (limit) cacheLimit = limit
+  cacheBytes = null
+}
+const mib = (n) => (n / 1048576).toFixed(1)
+const dirFor = (source) => path.join(cache, hash(keyOf(source)))
+const blobFor = (dir, digest) => path.join(dir, digest + '.bbmodel')
+const list = (dir) => {
+  try {
+    return fs.readdirSync(dir)
+  } catch (e) {
+    if (e.code === 'ENOENT') return []
+    throw e
+  }
+}
+const sizeOf = (f) => fs.statSync(f, { throwIfNoEntry: false })?.size || 0
+function measureCache() {
+  let total = 0
+  for (const d of list(cache))
+    if (fs.statSync(path.join(cache, d)).isDirectory())
+      for (const f of list(path.join(cache, d)))
+        total += sizeOf(path.join(cache, d, f))
+  return (cacheBytes = total)
+}
+function adjust(n) {
+  if (cacheBytes != null) cacheBytes += n
+}
+function readIndex(dir) {
+  const f = path.join(dir, 'index.json')
+  if (!fs.existsSync(f)) return []
+  try {
+    const entries = JSON.parse(fs.readFileSync(f, 'utf8'))
+    if (Array.isArray(entries)) return entries
+  } catch {}
+  fail('recovery_required', 'History index is unreadable: ' + f)
+}
+function writeIndex(dir, entries) {
+  const f = path.join(dir, 'index.json')
+  const before = sizeOf(f)
+  const b = Buffer.from(JSON.stringify(entries))
+  atomic(f, b, true)
+  adjust(b.length - before)
+}
+function removeBlob(dir, digest) {
+  const f = blobFor(dir, digest)
+  const size = sizeOf(f)
+  fs.rmSync(f, { force: true })
+  adjust(-size)
+}
+function evict(book, entry) {
+  book.entries.splice(book.entries.indexOf(entry), 1)
+  writeIndex(book.dir, book.entries)
+  if (!book.entries.some((x) => x.digest === entry.digest))
+    removeBlob(book.dir, entry.digest)
+}
+// Free space by dropping stale orphans, then the oldest automatic entries.
+// Manual snapshots, the newest entry and the newest accepted revision of each
+// source are always kept.
+function makeRoom(needed) {
+  if ((cacheBytes ?? measureCache()) + needed <= cacheLimit) return
+  // The running total can drift when files are archived outside Blocksmith.
+  if (measureCache() + needed <= cacheLimit) return
+  const books = []
+  for (const d of list(cache)) {
+    const dir = path.join(cache, d)
+    if (!fs.statSync(dir).isDirectory()) continue
+    try {
+      books.push({ dir, entries: readIndex(dir) })
+    } catch {
+      // An unreadable index may still reference its blobs. Leave it alone.
+    }
+  }
+  const now = Date.now()
+  for (const { dir, entries } of books) {
+    const used = new Set(entries.map((e) => e.digest))
+    for (const f of list(dir)) {
+      const m = /^([a-f0-9]{64})\.bbmodel$/.exec(f)
+      const st = m && !used.has(m[1]) && fs.statSync(path.join(dir, f))
+      if (st && now - st.mtimeMs > orphanAge) removeBlob(dir, m[1])
+    }
+  }
+  const candidates = []
+  for (const book of books) {
+    const keep = new Set([
+      book.entries[0],
+      book.entries.find((e) => e.category === 'accepted'),
+    ])
+    for (const e of book.entries)
+      if (Object.hasOwn(retention, e.category) && !keep.has(e))
+        candidates.push([book, e])
+  }
+  candidates.sort(([, a], [, b]) => Date.parse(a.time) - Date.parse(b.time))
+  for (const [book, e] of candidates) {
+    if (cacheBytes + needed <= cacheLimit) return
+    evict(book, e)
+  }
+  if (cacheBytes + needed > cacheLimit)
+    fail(
+      'cache_full',
+      `History cache is full (${mib(cacheBytes)} of ${mib(cacheLimit)} MiB used, ${mib(needed)} MiB needed). Only manual snapshots and the latest revision of each model remain. Archive old model folders from ${cache}.`,
+    )
+}
+function storeBlob(source, data) {
+  const dir = dirFor(source)
   fs.mkdirSync(dir, { recursive: true })
   const digest = hash(data),
-    blob = path.join(dir, digest + '.bbmodel'),
-    index = path.join(dir, 'index.json')
-  const entries = historyFor(source)
+    blob = blobFor(dir, digest)
   if (!fs.existsSync(blob)) {
-    let total = 0
-    for (const d of fs.readdirSync(cache))
-      for (const f of fs.readdirSync(path.join(cache, d)))
-        total += fs.statSync(path.join(cache, d, f)).size
-    if (total + Buffer.byteLength(data) > 512 * 1024 * 1024)
-      fail('cache_full', 'Clear unneeded backups before refreshing')
-    atomic(blob, Buffer.from(data))
+    const b = Buffer.from(data)
+    makeRoom(b.length)
+    atomic(blob, b)
+    adjust(b.length)
+  } else {
+    // Refresh the age so orphan cleanup spares a blob that is being reused.
+    const now = new Date()
+    fs.utimesSync(blob, now, now)
   }
   if (hash(fs.readFileSync(blob)) !== digest) fail('recovery_required', blob)
+  return digest
+}
+function addEntry(source, digest, category, detail = {}) {
+  const dir = dirFor(source),
+    blob = blobFor(dir, digest)
+  const entries = readIndex(dir)
   if (entries[0]?.digest === digest && entries[0].category === category) return
+  const data = fs.readFileSync(blob)
+  if (hash(data) !== digest) fail('recovery_required', blob)
   const { client, preview } = detail
   const model = JSON.parse(data)
-  const counts = {
-    elements: model.elements?.length || 0,
-    textures: model.textures?.length || 0,
-    animations: model.animations?.length || 0,
-  }
   entries.unshift({
     digest,
     source,
     category,
     time: new Date().toISOString(),
-    counts,
+    counts: {
+      elements: model.elements?.length || 0,
+      textures: model.textures?.length || 0,
+      animations: model.animations?.length || 0,
+    },
     client: typeof client === 'string' ? client.slice(0, 160) : undefined,
     preview:
       typeof preview === 'string' &&
@@ -300,21 +415,23 @@ function saveHistory(source, data, category, detail = {}) {
         : undefined,
   })
   const removed = []
-  while (entries.filter((x) => x.category === 'accepted').length > 20)
-    removed.push(
-      ...entries.splice(
-        entries.findLastIndex((x) => x.category === 'accepted'),
-        1,
-      ),
-    )
-  atomic(index, Buffer.from(JSON.stringify(entries)), true)
+  for (const [kind, max] of Object.entries(retention))
+    while (entries.filter((x) => x.category === kind).length > max)
+      removed.push(
+        ...entries.splice(
+          entries.findLastIndex((x) => x.category === kind),
+          1,
+        ),
+      )
+  writeIndex(dir, entries)
   for (const e of removed)
-    if (!entries.some((x) => x.digest === e.digest))
-      fs.rmSync(path.join(dir, e.digest + '.bbmodel'), { force: true })
+    if (!entries.some((x) => x.digest === e.digest)) removeBlob(dir, e.digest)
+}
+function saveHistory(source, data, category, detail) {
+  addEntry(source, storeBlob(source, data), category, detail)
 }
 function historyFor(source) {
-  const f = path.join(cache, hash(keyOf(source)), 'index.json')
-  return fs.existsSync(f) ? JSON.parse(fs.readFileSync(f, 'utf8')) : []
+  return readIndex(dirFor(source))
 }
 function atomic(p, b, overwrite = false) {
   const temp = p + '.' + id() + '.tmp'
@@ -528,10 +645,25 @@ export async function fileRequest({ op, args, allowed, protectedPaths }) {
       return checked(p)
     case 'stable':
       return stable(p, checked)
-    case 'accept': {
+    case 'prepare': {
+      // Store the blob before the editor commits. No index entry exists yet.
       const c = candidate(p, checked)
       if (c.digest !== data) fail('incomplete_write')
-      saveHistory(p, c.data, 'accepted', args[2])
+      storeBlob(p, c.data)
+      return true
+    }
+    case 'accept': {
+      checked(p)
+      // Older plugins accept before committing and rely on this re-read.
+      if (
+        !/^[a-f0-9]{64}$/.test(data) ||
+        !fs.existsSync(blobFor(dirFor(p), data))
+      ) {
+        const c = candidate(p, checked)
+        if (c.digest !== data) fail('incomplete_write')
+        storeBlob(p, c.data)
+      }
+      addEntry(p, data, 'accepted', args[2])
       return true
     }
     case 'history':
@@ -542,7 +674,7 @@ export async function fileRequest({ op, args, allowed, protectedPaths }) {
     case 'recover': {
       if (!/^[a-f0-9]{64}$/.test(data)) fail('invalid_arguments')
       const b = read(
-        path.join(cache, hash(keyOf(checked(p, true))), data + '.bbmodel'),
+        blobFor(dirFor(checked(p, true)), data),
         96 * 1024 * 1024,
       )
       if (hash(b) !== data) fail('recovery_required')

@@ -116,6 +116,14 @@ export const tools = {
     },
   ],
 }
+// Calls that change nothing in the editor or on disk are safe to retry.
+export function readOnly(name, args = {}) {
+  if (name === 'bb_status' || name === 'bb_inspect') return true
+  if (name === 'bb_render') return !args.destination
+  if (name === 'bb_export') return !!args.dryRun
+  if (name === 'bb_instructions') return (args.action || 'list') === 'list'
+  return false
+}
 export const definitions = Object.entries(tools).map(
   ([name, [description, shape]]) => ({
     name,

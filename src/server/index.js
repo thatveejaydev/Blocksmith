@@ -6,14 +6,15 @@ import {
   ListToolsRequestSchema,
   CallToolRequestSchema,
 } from '@modelcontextprotocol/sdk/types.js'
-import { definitions, validate } from './tools.js'
+import { definitions, validate, readOnly } from './tools.js'
 import { WebSocketServer, WebSocket } from 'ws'
 import { randomUUID, createHmac, randomBytes } from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
 import os from 'node:os'
 const port = Number(process.env.BLOCKSMITH_PORT || 9394),
-  host = '127.0.0.1'
+  host = '127.0.0.1',
+  timeout = Number(process.env.BLOCKSMITH_TIMEOUT_MS) || 30000
 const home = path.join(os.homedir(), '.blocksmith')
 fs.mkdirSync(home, { recursive: true, mode: 0o700 })
 const file = path.join(home, 'key')
@@ -29,7 +30,11 @@ const key = fs.readFileSync(file, 'utf8')
 if (!/^[a-f0-9]{64}$/.test(key)) throw Error('Invalid Blocksmith pairing file')
 const sign = (s) => createHmac('sha256', key).update(s).digest('hex')
 const error = (code, message = code) => ({
-  error: { code, message, retry: ['disconnected', 'busy'].includes(code) },
+  error: {
+    code,
+    message,
+    retry: ['disconnected', 'busy', 'timeout'].includes(code),
+  },
 })
 function formatValidationError(err) {
   if (Array.isArray(err?.issues) && err.issues.length) {
@@ -86,8 +91,20 @@ function updateIdentity(model) {
     announce()
   }
 }
+// A lost or late answer leaves a change uncertain, but a read can simply repeat.
+function lost(safe, code) {
+  if (!safe)
+    return error(
+      'outcome_unknown',
+      'Request interrupted. Inspect state before retrying.',
+    )
+  return code === 'timeout'
+    ? error('timeout', 'Blockbench did not answer in time. This call changes nothing and is safe to retry.')
+    : error('disconnected', 'Connection lost. This call changes nothing and is safe to retry.')
+}
 function failAll(code) {
-  for (const f of [...pending.values()]) f(error(code))
+  for (const p of [...pending.values()])
+    p.finish(code === 'disconnected' ? error(code) : lost(p.safe, code))
 }
 function route(req, done, signal) {
   const dest = peer || editor
@@ -98,25 +115,23 @@ function route(req, done, signal) {
         : error(reason),
     )
   const id = randomUUID(),
-    deadline = Date.now() + 30000
-  const abort = () => {
+    deadline = Date.now() + timeout,
+    safe = readOnly(req.name, req.args)
+  const abort = (code) => {
     send(dest, { cancel: id })
-    finish(
-      error(
-        'outcome_unknown',
-        'Request interrupted. Inspect state before retrying.',
-      ),
-    )
+    finish(lost(safe, code))
   }
-  const timer = setTimeout(abort, 30000)
+  const timer = setTimeout(abort, timeout, 'timeout')
+  const cancel = () => abort('cancelled')
   function finish(result) {
+    if (!pending.has(id)) return
     clearTimeout(timer)
     pending.delete(id)
-    signal?.removeEventListener('abort', abort)
+    signal?.removeEventListener('abort', cancel)
     done(result)
   }
-  pending.set(id, finish)
-  signal?.addEventListener('abort', abort, { once: true })
+  pending.set(id, { finish, safe })
+  signal?.addEventListener('abort', cancel, { once: true })
   send(dest, { ...req, id, deadline })
 }
 function hostConnection(s, req) {
@@ -174,7 +189,7 @@ function hostConnection(s, req) {
         )
         return
       }
-      if (role === 'editor') return pending.get(m.id)?.(m.result)
+      if (role === 'editor') return pending.get(m.id)?.finish(m.result)
       if (m.identify) {
         const { id, name, version, model, alias } = m.identify
         if (!/^[a-f0-9-]{36}$/.test(id)) return s.terminate()
@@ -243,7 +258,7 @@ function elect() {
     s.on('message', (raw) => {
       try {
         const m = JSON.parse(raw)
-        if (peer === s) return pending.get(m.id)?.(m.result)
+        if (peer === s) return pending.get(m.id)?.finish(m.result)
         if (m.ready && s.verified) {
           clearTimeout(timer)
           peer = s

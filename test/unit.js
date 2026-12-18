@@ -5,13 +5,17 @@ import path from 'node:path'
 import os from 'node:os'
 import vm from 'node:vm'
 import crypto from 'node:crypto'
-import { fileRequest } from '../src/server/files.js'
+import { fileRequest, configureHistory } from '../src/server/files.js'
 import { client } from './client.js'
 import { WebSocket } from 'ws'
 import { once } from 'node:events'
+const wait = (ms) => new Promise((r) => setTimeout(r, ms))
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'blocksmith-unit-'))
 const root = path.join(tmp, 'allowed')
 fs.mkdirSync(root)
+// Keep test history out of the real per-user cache.
+const historyRoot = path.join(tmp, 'history')
+configureHistory({ root: historyRoot })
 const file = path.join(root, 'file.bbmodel')
 const io = (op, ...args) =>
   fileRequest({ op, args, allowed: [root], protectedPaths: [file] })
@@ -1123,4 +1127,306 @@ test('dashboard remembers tabs, groups activity by caller and distinguishes inhe
   env.Outliner.selected.push({ uuid: 'other' })
   update(d)
   assert.equal(ui.selectionLock, 'Mixed')
+})
+
+test('history evicts old automatic revisions instead of blocking refreshes', async () => {
+  const dir = path.join(tmp, 'evict')
+  fs.mkdirSync(dir)
+  const store = path.join(tmp, 'evict-history')
+  const req = (op, ...args) =>
+    fileRequest({ op, args, allowed: [dir], protectedPaths: [] })
+  const src = path.join(dir, 'm.bbmodel')
+  const version = (n) =>
+    JSON.stringify({
+      meta: { model_format: 'free' },
+      elements: [],
+      name: 'v' + n,
+      pad: 'x'.repeat(900),
+    })
+  const used = () =>
+    fs
+      .readdirSync(store)
+      .flatMap((d) =>
+        fs.readdirSync(path.join(store, d)).map((f) => path.join(store, d, f)),
+      )
+      .reduce((n, f) => n + fs.statSync(f).size, 0)
+  configureHistory({ root: store, limit: 6000 })
+  try {
+    fs.writeFileSync(src, version('manual'))
+    await req('backup', src, (await req('stable', src)).data, 'manual')
+    const accepted = []
+    for (let i = 0; i < 8; i++) {
+      fs.writeFileSync(src, version(i))
+      const c = await req('stable', src)
+      await req('prepare', src, c.digest)
+      await req('accept', src, c.digest)
+      accepted.push(c.digest)
+    }
+    const entries = await req('history', src)
+    assert.equal(entries[0].digest, accepted.at(-1))
+    assert.equal(entries[0].category, 'accepted')
+    assert.ok(entries.some((e) => e.category === 'manual'))
+    assert.ok(entries.length < 9, 'old accepted revisions were evicted')
+    // Eviction runs before each new snapshot. Only the index may grow past it.
+    const index = fs
+      .readdirSync(store)
+      .reduce((n, d) => n + fs.statSync(path.join(store, d, 'index.json')).size, 0)
+    assert.ok(used() - index <= 6000)
+    // A prepared snapshot is not history until the editor commits it.
+    fs.writeFileSync(src, version('pending'))
+    const pending = await req('stable', src)
+    await req('prepare', src, pending.digest)
+    assert.ok(
+      !(await req('history', src)).some((e) => e.digest === pending.digest),
+    )
+    // With only protected entries left, the error explains what remains.
+    configureHistory({ root: store, limit: 10 })
+    fs.writeFileSync(src, version('full'))
+    const full = await req('stable', src)
+    await assert.rejects(req('prepare', src, full.digest), {
+      code: 'cache_full',
+      message: /manual snapshots/,
+    })
+    assert.ok((await req('history', src)).some((e) => e.category === 'manual'))
+  } finally {
+    configureHistory({ root: historyRoot, limit: 512 * 1024 * 1024 })
+  }
+})
+
+function stagingEnv() {
+  const env = makePluginEnv()
+  const { docs, fingerprint } = env.__exports
+  env.localStorage = { getItem() {}, setItem() {} }
+  env.Format = env.Project.format
+  env.ui = {}
+  env.snapshotInfo = () => ({})
+  const tab = env.Project
+  tab.select = () => {
+    env.Project = tab
+    return true
+  }
+  tab.close = async () => true
+  const d = {
+    tab,
+    source: tab.save_path,
+    handle: 'h',
+    baseline: fingerprint(),
+    watch: false,
+  }
+  docs.set('h', d)
+  env.stable = async (source) => ({
+    source,
+    digest: 'new',
+    deps: [source],
+    data: JSON.stringify({ meta: { model_format: 'free' }, elements: [] }),
+  })
+  const staged = {
+    name: 'staged',
+    uuid: 'tab-2',
+    format: { id: 'free' },
+    saved: true,
+    undo: { index: 0, current_save: null },
+    elements: [],
+    textures: [],
+    animations: [],
+    closed: false,
+    select() {
+      env.Project = staged
+      return true
+    },
+    async close() {
+      staged.closed = true
+      return true
+    },
+  }
+  env.ops = []
+  env.io = async (op) => {
+    env.ops.push(op)
+    return null
+  }
+  // A pending texture decode is where an artist can act on the staging tab.
+  const load = (onDecode) => {
+    env.Codecs.project.load = () => {
+      env.Project = staged
+      env.ModelProject.all.push(staged)
+      env.Texture.all = onDecode ? [{ img: { decode: onDecode } }] : []
+    }
+  }
+  return { env, tab, d, staged, load }
+}
+
+test('staging keeps artist edits whatever error ends the refresh', async () => {
+  // Edit the staging tab, then switch away before staging finishes.
+  let { env, tab, staged, load } = stagingEnv()
+  load(async () => {
+    staged.undo.index++
+    env.Project = tab
+  })
+  await assert.rejects(env.__exports.dispatch('bb_refresh', {}), {
+    code: 'staging_edited',
+    message: /kept as an unsaved copy/,
+  })
+  assert.equal(staged.closed, false)
+  assert.equal(staged.save_path, '')
+  assert.equal(staged.saved, false)
+  assert.deepEqual(env.ops, [])
+  // Cancellation with an edit keeps the copy too.
+  ;({ env, tab, staged, load } = stagingEnv())
+  load(async () => {
+    staged.undo.index++
+    env.context = { cancelled: true, deadline: Date.now() + 1000 }
+  })
+  await assert.rejects(env.__exports.dispatch('bb_refresh', {}))
+  assert.equal(staged.closed, false)
+  // Without edits the staging tab is discarded as before.
+  ;({ env, tab, staged, load } = stagingEnv())
+  load(async () => {
+    env.Project = tab
+  })
+  await assert.rejects(env.__exports.dispatch('bb_refresh', {}), {
+    code: 'busy',
+  })
+  assert.equal(staged.closed, true)
+})
+
+test('history records a revision as accepted only after the tab is replaced', async () => {
+  // A failure after staging leaves no accepted entry.
+  let { env, tab, d, staged, load } = stagingEnv()
+  load()
+  tab.select = () => false
+  await assert.rejects(env.__exports.dispatch('bb_refresh', {}), {
+    code: 'busy',
+  })
+  assert.deepEqual(env.ops, ['prepare'])
+  assert.equal(staged.closed, true)
+  assert.equal(d.tab, tab)
+  // A successful replacement accepts after commit.
+  ;({ env, tab, d, staged, load } = stagingEnv())
+  load()
+  const applied = await env.__exports.dispatch('bb_refresh', {})
+  assert.equal(applied.status, 'applied')
+  assert.deepEqual(env.ops, ['prepare', 'accept'])
+  assert.equal(d.tab, staged)
+  assert.equal(applied.historyIssue, undefined)
+  // A history failure after commit is reported, not turned into a failed refresh.
+  ;({ env, tab, d, staged, load } = stagingEnv())
+  load()
+  env.io = async (op) => {
+    if (op === 'accept') env.fail('cache_full', 'History cache is full')
+  }
+  const partial = await env.__exports.dispatch('bb_refresh', {})
+  assert.equal(partial.status, 'applied')
+  assert.match(partial.historyIssue, /History cache is full/)
+  assert.equal(d.tab, staged)
+})
+
+test('timeouts and lost connections say whether a retry is safe', async (t) => {
+  const port = 45000 + Math.floor(Math.random() * 10000)
+  const c = await client(port, undefined, { BLOCKSMITH_TIMEOUT_MS: '400' })
+  t.after(() => c.close())
+  await c.callTool({ name: 'bb_status', arguments: {} })
+  // A silent editor never answers. Pair it like the plugin does.
+  const key = fs.readFileSync(path.join(os.homedir(), '.blocksmith', 'key'), 'utf8')
+  const sign = (s) => crypto.createHmac('sha256', key).update(s).digest('hex')
+  const editor = new WebSocket('ws://127.0.0.1:' + port)
+  const hello = JSON.parse((await once(editor, 'message'))[0])
+  editor.send(
+    JSON.stringify({ role: 'editor', version: 1, proof: sign('editor:' + hello.nonce) }),
+  )
+  assert.ok(JSON.parse((await once(editor, 'message'))[0]).ready)
+  const call = async (name, args = {}) =>
+    JSON.parse((await c.callTool({ name, arguments: args })).content[0].text)
+      .error
+  for (const [name, args] of [
+    ['bb_status'],
+    ['bb_inspect', { section: 'summary' }],
+    ['bb_render', {}],
+    ['bb_export', { project: 'p', destination: 'C:/x.bbmodel', dryRun: true }],
+  ])
+    assert.deepEqual(
+      { code: (await call(name, args)).code, retry: true },
+      { code: 'timeout', retry: true },
+      name,
+    )
+  for (const [name, args] of [
+    ['bb_refresh', { project: 'p' }],
+    ['bb_render', { destination: 'C:/x.png' }],
+    ['bb_instructions', { action: 'claim', ids: [crypto.randomUUID()] }],
+  ]) {
+    const e = await call(name, args)
+    assert.equal(e.code, 'outcome_unknown', name)
+    assert.equal(e.retry, false, name)
+  }
+  // Losing the editor mid-call is safe to repeat for reads only.
+  const read = call('bb_inspect', {})
+  const write = call('bb_refresh', { project: 'p' })
+  await wait(50)
+  editor.close()
+  assert.deepEqual(await read, {
+    code: 'disconnected',
+    message: 'Connection lost. This call changes nothing and is safe to retry.',
+    retry: true,
+  })
+  assert.equal((await write).code, 'outcome_unknown')
+})
+
+test('a created model that fails to open is reported as created, not busy', async () => {
+  const env = makePluginEnv()
+  env.workingDirectory = () => '/w'
+  const created = {
+    workspace: '/w/Jeep',
+    path: '/w/Jeep/Jeep.bbmodel',
+    folders: { textures: '/w/Jeep/textures' },
+  }
+  env.ioAt = async (_folder, op) =>
+    op === 'create' ? created : env.fail('busy', 'Active tab changed')
+  await assert.rejects(env.__exports.dispatch('bb_create', { name: 'Jeep' }), (e) => {
+    assert.equal(e.code, 'created_not_opened')
+    assert.match(e.message, /bb_open/)
+    assert.equal(e.details.path, created.path)
+    assert.equal(e.details.cause, 'busy')
+    return true
+  })
+})
+
+test('history problems never block a refresh, and post-stage edits survive cleanup', async () => {
+  // An older host without prepare still records history through accept.
+  let { env, d, staged, load } = stagingEnv()
+  load()
+  env.io = async (op) => {
+    env.ops.push(op)
+    if (op === 'prepare') env.fail('invalid_operation')
+  }
+  let r = await env.__exports.dispatch('bb_refresh', {})
+  assert.equal(r.status, 'applied')
+  assert.deepEqual(env.ops, ['prepare', 'accept'])
+  assert.equal(r.historyIssue, undefined)
+  // A full cache applies the refresh and reports the missing history.
+  ;({ env, d, staged, load } = stagingEnv())
+  load()
+  env.io = async (op) => {
+    env.ops.push(op)
+    if (op === 'prepare') env.fail('cache_full', 'History cache is full')
+  }
+  r = await env.__exports.dispatch('bb_refresh', {})
+  assert.equal(r.status, 'applied')
+  assert.equal(d.tab, staged)
+  assert.deepEqual(env.ops, ['prepare'])
+  assert.match(r.historyIssue, /History cache is full/)
+  // An edit to the staged tab while history is prepared is kept on failure.
+  let tab
+  ;({ env, tab, d, staged, load } = stagingEnv())
+  load()
+  env.io = async (op) => {
+    if (op === 'prepare') {
+      staged.undo.index++
+      env.fail('io_error', 'disk unavailable')
+    }
+  }
+  await assert.rejects(env.__exports.dispatch('bb_refresh', {}), {
+    code: 'io_error',
+  })
+  assert.equal(staged.closed, false)
+  assert.equal(staged.save_path, '')
+  assert.equal(d.tab, tab)
 })

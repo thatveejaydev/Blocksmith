@@ -74,15 +74,41 @@ const requests = new Map()
 function io(op, ...args) {
   return ioAt(workingDirectory(), op, ...args)
 }
+// File operations that change nothing on disk. Their timeouts are safe to retry.
+const readOps = new Set([
+  'workspaces',
+  'checked',
+  'stable',
+  'history',
+  'recover',
+  'stamp',
+])
 function ioAt(folder, op, ...args) {
   checkpoint()
   if (!online) fail('disconnected')
   const request = id()
+  // Answer before the server's own deadline for this call expires.
+  const wait = context?.deadline
+    ? Math.max(1000, context.deadline - Date.now() - 1000)
+    : 15000
   return new Promise((resolve, reject) => {
     const timer = setTimeout(() => {
       requests.delete(request)
-      reject(Error('File service timed out'))
-    }, 15000)
+      const read =
+        readOps.has(op) || (op === 'references' && args[1] === undefined)
+      reject(
+        Object.assign(
+          Error(
+            read
+              ? 'File service timed out. Nothing was changed; retry is safe.'
+              : 'File service timed out. The ' +
+                  op +
+                  ' operation may still complete. Inspect state before retrying.',
+          ),
+          { code: read ? 'timeout' : 'outcome_unknown' },
+        ),
+      )
+    }, wait)
     requests.set(request, (m) => {
       clearTimeout(timer)
       requests.delete(request)
