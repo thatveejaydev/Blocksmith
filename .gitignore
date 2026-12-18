@@ -9,6 +9,10 @@ node_modules/
 !.env.example
 .blocksmith/
 
+# Local agent instructions
+/AGENTS.md
+/CLAUDE.md
+
 # Logs, test coverage and temporary files
 *.log
 coverage/
