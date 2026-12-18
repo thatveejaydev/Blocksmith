@@ -346,7 +346,7 @@
         hidden
         type="file"
         multiple
-        accept="image/png"
+        accept=".png,.jpg,.jpeg,.webp,.gif,.bmp"
         @change="attach"
       />
       <p v-if="ui.referenceIssue" class="blocksmith-warning">{{ui.referenceIssue}}</p>
@@ -407,8 +407,9 @@
           </div>
         </section>
       </dialog>
-      <button class="blocksmith-drop" @click="choose(null)">
-        {{ui.pictures.length?'Add PNG':'Drop PNGs or choose files'}}
+      <button class="blocksmith-drop" @click="choose(null)"
+        title="PNG, JPEG, WebP, GIF or BMP · Up to 8 MiB each">
+        {{ui.pictures.length?'Add images':'Drop images or choose files'}}
       </button>
     </section>
     <section v-if="ui.managed">

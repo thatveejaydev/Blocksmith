@@ -334,6 +334,39 @@ function updatePicture(key, uuid, fields) {
     list[index] = { ...list[index], ...fields }
   })
 }
+async function referenceData(file) {
+  const limit = 8 * 1024 * 1024
+  if (file.size > limit) fail(`${file.name} exceeds 8 MiB`)
+  const header = Buffer.from(await file.slice(0, 12).arrayBuffer())
+  if (header.subarray(0, 4).toString('hex') === '89504e47') {
+    const image = new Image()
+    image.src = png(Buffer.from(await file.arrayBuffer()))
+    await image.decode()
+    return image.src.split(',')[1]
+  }
+  const signature = header.toString('latin1')
+  if (!/^(?:\xff\xd8\xff|GIF8[79]a|BM|RIFF[\s\S]{4}WEBP)/.test(signature))
+    fail('Choose a PNG, JPEG, WebP, GIF or BMP image')
+
+  // Decode the first frame and keep the stored board and MCP payloads PNG-only.
+  const bitmap = await createImageBitmap(file).catch(() => fail(`Cannot decode ${file.name}`))
+  try {
+    const canvas = document.createElement('canvas')
+    let scale = Math.min(1, Math.sqrt(16777216 / (bitmap.width * bitmap.height)),
+      16384 / Math.max(bitmap.width, bitmap.height))
+    while (true) {
+      canvas.width = Math.max(1, Math.floor(bitmap.width * scale))
+      canvas.height = Math.max(1, Math.floor(bitmap.height * scale))
+      canvas.getContext('2d').drawImage(bitmap, 0, 0, canvas.width, canvas.height)
+      const blob = await new Promise(resolve => canvas.toBlob(resolve, 'image/png'))
+      if (!blob) fail(`Cannot convert ${file.name}`)
+      if (blob.size <= limit) return Buffer.from(await blob.arrayBuffer()).toString('base64')
+      scale *= Math.min(0.9, Math.sqrt(limit / blob.size))
+    }
+  } finally {
+    bitmap.close()
+  }
+}
 async function attach(event) {
   const files = Array.from(
     event.target.files || event.dataTransfer?.files || [],
@@ -348,19 +381,14 @@ async function attach(event) {
     if (!files.length) return
     const incoming = []
     if (files.length > 8 || (replace && files.length > 1))
-      fail('Choose up to eight PNGs or one replacement')
+      fail('Choose up to eight images or one replacement')
     for (const file of files) {
-      if (file.type !== 'image/png' || file.size > 8388608)
-        fail('Choose a PNG under 8 MiB')
-      const image = new Image()
-      image.src = png(Buffer.from(await file.arrayBuffer()))
-      await image.decode()
       incoming.push({
         uuid: id(),
-        name: file.name.replace(/\.png$/i, '').slice(0, 60).trim() || 'Reference',
+        name: file.name.replace(/\.(png|jpe?g|webp|gif|bmp)$/i, '').slice(0, 60).trim() || 'Reference',
         purposes: ['General reference'],
         notes: '',
-        data: image.src.split(',')[1],
+        data: await referenceData(file),
       })
     }
     if (handle !== current()?.handle) fail('Active project changed')

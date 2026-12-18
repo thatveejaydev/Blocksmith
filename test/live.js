@@ -450,7 +450,29 @@ assert.equal((await call('status')).images.length, 0)
 const replaced = await call('inspect', { section: 'reference', pixels: true })
 assert.deepEqual(replaced.references, [edited])
 assert.equal(replaced.images[0].toString('base64'), colors[0].split(',')[1])
-console.log('reference board persistence passed')
+await run(`(async () => {
+  const panel = ${panel}
+  const canvas = document.createElement('canvas')
+  canvas.width = 12
+  canvas.height = 9
+  const file = (name, data) => new File([Uint8Array.from(atob(data), c => c.charCodeAt(0))], name)
+  const jpeg = file('Photo.JPG', canvas.toDataURL('image/jpeg').split(',')[1])
+  const webp = file('Detail.webp', canvas.toDataURL('image/webp').split(',')[1])
+  const gif = file('Pose.gif', 'R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==')
+  const bmp = file('Shape.bmp', 'Qk06AAAAAAAAADYAAAAoAAAAAQAAAAEAAAABABgAAAAAAAQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==')
+  panel.ui.replacing = {key:panel.ui.scope, id:panel.ui.pictures[0].uuid}
+  await panel.attach({target:{files:[jpeg]}})
+  if (panel.ui.error) throw Error(panel.ui.error)
+  await panel.attach({target:{}, dataTransfer:{files:[webp, gif, bmp]}})
+  if (panel.ui.error) throw Error(panel.ui.error)
+})()`)
+const mixed = await call('status')
+assert.deepEqual(mixed.referenceBoard.items[0], edited)
+assert.deepEqual(mixed.referenceBoard.items.map(r => r.label), ['Side', 'Detail', 'Pose', 'Shape'])
+assert.equal(mixed.images.length, 4)
+for (const image of mixed.images) assert.equal(image.subarray(1, 4).toString(), 'PNG')
+assert.equal(mixed.images[0].readUInt32BE(16), 12)
+console.log('reference board persistence and image formats passed')
 
 write(18, false, 'bedrock')
 const bedrock = path.join(root, 'bedrock.bbmodel')
