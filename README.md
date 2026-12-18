@@ -149,6 +149,15 @@ See the [technical reference](docs/REFERENCE.md) for the complete MCP tool list 
 **Does Blocksmith include an AI?**
 No. Blocksmith connects the AI you already use to Blockbench. It never calls an AI service itself.
 
+**Which AI models can I use?**
+You can use a cloud-hosted or local model that can call tools through an AI app that supports MCP over stdio. To create or edit models and textures, the app needs its own file-writing tools and permission to write to your local model folder.
+
+**Who decides how the model is built?**
+You set the creative direction. Your assistant chooses how to build, texture and animate the model. Blocksmith checks changes, loads them into Blockbench and provides inspection data and renders so the assistant can review its work.
+
+**What determines the quality of the results?**
+A more capable AI model can help with complex shapes, proportions and textures. A model with vision can also compare renders with your reference images and spot details to refine. Clear prompts, useful references and feedback across several revisions all influence the final result.
+
 **Does it cost anything?**
 Blocksmith is free and open source under the MIT license. Your AI app may have its own costs.
 
@@ -180,6 +189,10 @@ Click **Disconnect** in the Blocksmith panel, remove `blocksmith` from your AI a
 ## Learn more
 
 - [Technical reference](docs/REFERENCE.md): working folders, sync and recovery, history storage, the reference board and tool details.
+
+---
+
+Blocksmith is an independent project and is not affiliated with or endorsed by the Blockbench team.
 
 ## License
 
