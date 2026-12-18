@@ -50,11 +50,7 @@
     </button>
   </section>
   <section v-if="drawer==='settings'">
-    <h4>Settings · {{ui.roots.length}} allowed folders</h4>
-    <button @click="action('folder')">Allow folder</button>
-    <div v-for="(root,i) in ui.roots" class="blocksmith-card">
-      {{root}} <button @click="action('remove',i)">Remove</button>
-    </div>
+    <h4>Settings</h4>
     <div>Blocksmith 0.0.1 · Port {{ui.port}}</div>
     <input
       v-if="!ui.enabled"
@@ -325,6 +321,16 @@
       <div v-for="part in ui.protection" :key="part.uuid" class="blocksmith-row">
         <span :title="part.uuid">{{part.name}}</span>
         <button @click="changeProtection('unlock',part.uuid)">Unlock</button>
+      </div>
+    </section>
+    <section>
+      <h4>Working directory</h4>
+      <div class="blocksmith-card" v-if="ui.workspace">{{ui.workspace}}</div>
+      <div class="blocksmith-controls">
+        <button @click="action('folder')">
+          {{ui.workspace?'Change folder':'Choose folder'}}
+        </button>
+        <button v-if="ui.workspace" @click="action('showFolder')">Show in folder</button>
       </div>
     </section>
     <section>

@@ -44,21 +44,22 @@ async function action(which, index) {
     }
     return
   }
-  if (which === 'folder') {
-    const f = Blockbench.pickDirectory({
-      title: 'Allow Blocksmith to read and export here',
-    })
-    if (f) {
-      roots = [...new Set([...roots, local(f)])]
-      ui.roots = [...roots]
-      localStorage.setItem('blocksmith_roots', JSON.stringify(roots))
+  if (which === 'folder' || which === 'showFolder') {
+    try {
+      const tab = Project
+      const folder = workingDirectory(tab)
+      if (which === 'showFolder') {
+        if (folder) Filesystem.showFileInFolder(folder)
+        return
+      }
+      const selected = Blockbench.pickDirectory({
+        title: 'Choose the working directory for Blocksmith',
+        startpath: folder || undefined,
+      })
+      if (selected && tab === Project) ui.workspace = chooseDirectory(tab, selected)
+    } catch (e) {
+      ui.error = e.message
     }
-    return
-  }
-  if (which === 'remove') {
-    roots.splice(index, 1)
-    ui.roots = [...roots]
-    localStorage.setItem('blocksmith_roots', JSON.stringify(roots))
     return
   }
   if (!d) return

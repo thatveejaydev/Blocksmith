@@ -12,8 +12,6 @@ const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 function fail(code, message = code) {
   throw Object.assign(Error(message), { code })
 }
-let roots = [],
-  protectedFiles = []
 function local(p) {
   if (!path.isAbsolute(p) || /^[\\/]{2}/.test(p) || p.slice(2).includes(':'))
     fail('blocked_path', 'Absolute local paths only')
@@ -25,14 +23,13 @@ function inside(parent, p) {
     !path.isAbsolute(rel) && rel !== '..' && !rel.startsWith('..' + path.sep)
   )
 }
-function checked(p, output = false) {
+function checkPath(folder, p, output = false) {
   p = local(p)
   const test = (f) => {
-    if (!roots.some((r) => inside(r, f)) || inside(home, f))
+    if (!folder || !inside(folder, f) || inside(home, f))
       fail(
         'blocked_path',
-        p +
-          ' is outside allowed folders. Check bb_status for workspace and allowedFolders.',
+        p + ' is outside the working directory. Check bb_status for workspace.',
       )
   }
   test(p)
@@ -72,7 +69,7 @@ function parseJson(raw, filePath, reviver) {
     throw e
   }
 }
-function clean(model, source, hashes) {
+function clean(model, source, hashes, checked) {
   const format = model.meta?.model_format
   if (!['free', 'bedrock'].includes(format))
     fail(
@@ -191,7 +188,7 @@ function clean(model, source, hashes) {
   }
   return deps
 }
-function candidate(source) {
+function candidate(source, checked) {
   const p = checked(source)
   if (!/\.bbmodel$/i.test(p))
     fail('unsupported_format', `Expected .bbmodel file: ${path.basename(p)}`)
@@ -202,7 +199,7 @@ function candidate(source) {
       fail('invalid_project', `Disallowed key "${k}" in ${path.basename(p)}`)
     return v
   })
-  const deps = clean(model, p, hashes),
+  const deps = clean(model, p, hashes, checked),
     data = JSON.stringify(model)
   const manifest = p + '.blocksmith.json'
   if (fs.existsSync(manifest)) {
@@ -229,13 +226,13 @@ function candidate(source) {
   }
   return { source: p, deps, data, digest: hash(data) }
 }
-async function stable(p) {
+async function stable(p, checked) {
   let last
   for (let i = 0; i < 3; i++) {
     try {
-      const a = candidate(p)
+      const a = candidate(p, checked)
       await delay(90 * (i + 1))
-      if (candidate(p).digest === a.digest) return a
+      if (candidate(p, checked).digest === a.digest) return a
       last = null
     } catch (e) {
       if (
@@ -330,7 +327,15 @@ function atomic(p, b, overwrite = false) {
     fs.rmSync(temp, { force: true })
   }
 }
-function publish(dest, b, ext, overwrite = false, dry = false) {
+function publish(
+  checked,
+  protectedFiles,
+  dest,
+  b,
+  ext,
+  overwrite = false,
+  dry = false,
+) {
   const p = checked(dest, true)
   if (path.extname(p).toLowerCase() !== ext) fail('unsupported_format')
   if (protectedFiles.some((f) => keyOf(f) === keyOf(p)))
@@ -340,45 +345,36 @@ function publish(dest, b, ext, overwrite = false, dry = false) {
   return { path: p, bytes: b.length, sha256: hash(b), dryRun: dry }
 }
 
-// Resolve each grant independently. A moved folder must not disable other grants.
-function resolveFolders(allowed) {
-  const valid = new Map()
-  for (const folder of allowed) {
-    try {
-      const real = local(fs.realpathSync(local(folder)))
-      if (!inside(home, real) && fs.statSync(real).isDirectory())
-        valid.set(keyOf(real), real)
-    } catch {
-      // Missing or inaccessible grants remain in the panel for the artist to remove.
-    }
+function resolveDirectory(allowed) {
+  if (allowed?.length !== 1) return null
+  try {
+    const real = local(fs.realpathSync(local(allowed[0])))
+    if (!inside(home, real) && fs.statSync(real).isDirectory()) return real
+  } catch {
+    // A moved or inaccessible directory grants no access.
   }
-  return [...valid.values()]
-}
-function discovery() {
-  const workspace =
-    roots.find((folder) => {
-      try {
-        fs.accessSync(folder, fs.constants.W_OK)
-        return true
-      } catch {
-        return false
-      }
-    }) ?? null
-  return { workspace, allowedFolders: roots }
+  return null
 }
 export async function fileRequest({ op, args, allowed, protectedPaths }) {
-  roots = resolveFolders(allowed)
-  protectedFiles = protectedPaths
+  // Keep the same boundary across both reads of an asynchronous stability check.
+  const folder = resolveDirectory(allowed)
+  const checked = (p, output) => checkPath(folder, p, output)
   const [p, data, category] = args
   switch (op) {
     case 'workspaces':
-      return discovery()
+      if (folder) {
+        try {
+          fs.accessSync(folder, fs.constants.W_OK)
+          return { workspace: folder }
+        } catch {}
+      }
+      return { workspace: null }
     case 'checked':
       return checked(p)
     case 'stable':
-      return stable(p)
+      return stable(p, checked)
     case 'accept': {
-      const c = candidate(p)
+      const c = candidate(p, checked)
       if (c.digest !== data) fail('incomplete_write')
       saveHistory(p, c.data, 'accepted', args[2])
       return true
@@ -406,7 +402,13 @@ export async function fileRequest({ op, args, allowed, protectedPaths }) {
         .flat()
         .join('/')
     case 'publish':
-      return publish(p, Buffer.from(data, 'base64'), ...args.slice(2))
+      return publish(
+        checked,
+        protectedPaths,
+        p,
+        Buffer.from(data, 'base64'),
+        ...args.slice(2),
+      )
     default:
       fail('invalid_operation')
   }

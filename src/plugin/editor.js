@@ -391,6 +391,7 @@ async function sync(d, a, source = d?.source, backup = false) {
       },
     })
     docs.set(d.handle, d)
+    if (!active) pendingFolder = null
     return {
       ...summary(d),
       previous,
@@ -430,8 +431,7 @@ async function dispatch(name, a) {
       // An older host can remain alive until the last client exits.
       return {
         workspace: null,
-        allowedFolders: [...roots],
-        workspaceIssue: 'Restart Blocksmith server to verify folders',
+        workspaceIssue: 'Restart Blocksmith server to verify the working directory',
       }
     })
     const active = current()
@@ -443,7 +443,8 @@ async function dispatch(name, a) {
       connected: true,
       version: '0.0.1',
       blockbench: Blockbench.version,
-      ...folders,
+      workspace: folders.workspace,
+      ...(folders.workspaceIssue ? { workspaceIssue: folders.workspaceIssue } : {}),
       active: active?.handle,
       ...(refCount ? { references: refCount } : {}),
       tabs: [...docs.values()].map(summary),

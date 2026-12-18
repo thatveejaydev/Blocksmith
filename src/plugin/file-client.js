@@ -11,7 +11,50 @@ const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 function fail(code, message = code) {
   throw Object.assign(Error(message), { code })
 }
-let roots = JSON.parse(localStorage.getItem('blocksmith_roots') || '[]')
+// Unsaved tabs have no stable path. Keep their choices local to the tab.
+const draftFolders = new WeakMap()
+let pendingFolder = null
+const folderKey = (source) => 'blocksmith_workspace_' + hash(keyOf(source))
+function containsSource(folder, source) {
+  const rel = path.relative(folder, source)
+  return (
+    !!rel &&
+    !path.isAbsolute(rel) &&
+    rel !== '..' &&
+    !rel.startsWith('..' + path.sep)
+  )
+}
+function workingDirectory(tab = Project) {
+  if (!tab) return pendingFolder
+  const source = tab.save_path
+  if (!source) return draftFolders.get(tab) || null
+  try {
+    local(source)
+  } catch {
+    return null
+  }
+  const key = folderKey(source)
+  const draft = draftFolders.get(tab)
+  if (draft) {
+    draftFolders.delete(tab)
+    if (containsSource(draft, source)) localStorage.setItem(key, draft)
+  }
+  const saved = localStorage.getItem(key)
+  return saved && containsSource(saved, source) ? saved : path.dirname(source)
+}
+function chooseDirectory(tab, folder) {
+  const selected = local(folder)
+  if (tab?.save_path) {
+    if (!containsSource(selected, tab.save_path))
+      fail(
+        'blocked_path',
+        'Choose a folder containing this model. Use Save As to move it.',
+      )
+    localStorage.setItem(folderKey(tab.save_path), selected)
+  } else if (tab) draftFolders.set(tab, selected)
+  else pendingFolder = selected
+  return selected
+}
 function local(p) {
   if (!path.isAbsolute(p) || /^[\\/]{2}/.test(p) || p.slice(2).includes(':'))
     fail('blocked_path', 'Absolute local paths only')
@@ -32,6 +75,7 @@ function io(op, ...args) {
   checkpoint()
   if (!online) fail('disconnected')
   const request = id()
+  const folder = workingDirectory()
   return new Promise((resolve, reject) => {
     const timer = setTimeout(() => {
       requests.delete(request)
@@ -48,7 +92,7 @@ function io(op, ...args) {
         request,
         op,
         args,
-        allowed: roots,
+        allowed: folder ? [folder] : [],
         protectedPaths: [
           ...[...docs.values()].flatMap((d) => d.deps),
           ...ModelProject.all.map((t) => t.save_path).filter(Boolean),

@@ -20,7 +20,7 @@ const view = z.enum([
 const size = z.int().min(32).max(2048).optional()
 export const tools = {
   bb_status: [
-    'Connection, workspace for new files, allowed folders and tabs.',
+    'Connection, active project working directory (workspace) and tabs.',
     {},
   ],
   bb_open: [

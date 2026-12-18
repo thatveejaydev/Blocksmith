@@ -17,29 +17,44 @@ const io = (op, ...args) =>
   fileRequest({ op, args, allowed: [root], protectedPaths: [file] })
 const model = { meta: { model_format: 'free' }, elements: [] }
 fs.writeFileSync(file, JSON.stringify(model))
-test('workspace discovery uses only valid grants and skips missing paths', async () => {
+test('working directory follows tabs, first save and reopen', () => {
+  const values = new Map([['blocksmith_roots', JSON.stringify([tmp])]])
+  const env = {
+    require: (name) => ({ fs, path, crypto, os })[name],
+    localStorage: {
+      getItem: (key) => values.get(key),
+      setItem: (key, value) => values.set(key, value),
+    },
+  }
+  const [get, choose] = vm.runInNewContext(
+    fs.readFileSync('src/plugin/file-client.js', 'utf8') +
+      '\n;[workingDirectory, chooseDirectory]',
+    env,
+  )
+  const draft = {}
+  assert.equal(get(null), null)
+  choose(draft, tmp)
+  assert.equal(get({}), null)
+  assert.equal(get(draft), tmp)
+  draft.save_path = file
+  assert.equal(get(draft), tmp)
+  assert.equal(get({ save_path: file }), tmp)
+  const sibling = { save_path: path.join(root, 'another.bbmodel') }
+  assert.equal(get(sibling), root)
+  assert.throws(() => choose(sibling, path.join(tmp, 'outside')), { code: 'blocked_path' })
+  assert.equal(get(sibling), root)
+  draft.save_path = sibling.save_path
+  assert.equal(get(draft), root)
+})
+test('workspace discovery accepts exactly one valid directory', async () => {
   const discover = (allowed) =>
     fileRequest({ op: 'workspaces', args: [], allowed, protectedPaths: [] })
-  const empty = { workspace: null, allowedFolders: [] }
-  assert.deepEqual(await discover([]), empty)
-  const missing = path.join(tmp, 'missing')
-  assert.deepEqual(await discover([missing, file, 'relative']), empty)
-  const second = path.join(tmp, 'another folder')
-  fs.mkdirSync(second)
-  const canonical = fs.realpathSync(root)
-  assert.deepEqual(await discover([missing, root, root, second]), {
-    workspace: canonical,
-    allowedFolders: [canonical, fs.realpathSync(second)],
-  })
-  assert.equal(
-    await fileRequest({
-      op: 'checked',
-      args: [file],
-      allowed: [missing, root],
-      protectedPaths: [],
-    }),
-    fs.realpathSync(file),
-  )
+  for (const invalid of [[], [file], ['relative'], [path.join(tmp, 'missing')], [root, tmp]])
+    assert.deepEqual(await discover(invalid), { workspace: null })
+  assert.deepEqual(await discover([root]), { workspace: fs.realpathSync(root) })
+  const reading = io('stable', file)
+  await discover([])
+  assert.equal((await reading).source, fs.realpathSync(file))
 })
 test('confines project and linked texture reads including junctions', async () => {
   const outside = path.join(tmp, 'other')
@@ -484,7 +499,7 @@ function makePluginEnv() {
     online: true,
     refs: new Map(),
     io: async (op) =>
-      op === 'workspaces' ? { workspace: null, allowedFolders: [] } : null,
+      op === 'workspaces' ? { workspace: null } : null,
     Blockbench: { version: '5.2.4' },
     Project: {
       uuid: 'tab-1',
@@ -1006,7 +1021,6 @@ test('dashboard remembers tabs, groups activity by caller and distinguishes inhe
   const store = new Map()
   const parent = { uuid: 'group', name: 'Group' }
   const env = {
-    roots: [],
     localStorage: {
       getItem: (key) => store.get(key),
       setItem: (key, value) => store.set(key, value),

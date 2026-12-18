@@ -22,7 +22,7 @@ const ui = {
   events: [],
   error: '',
   notice: '',
-  roots: [...roots],
+  workspace: null,
   watch: false,
   paused: false,
   managed: false,
@@ -138,6 +138,7 @@ function quantity(n, label) {
   return n + ' ' + label + (n === 1 ? '' : 's')
 }
 function updatePanel(d) {
+  ui.workspace = workingDirectory()
   ui.now = Date.now()
   ui.online = online
   ui.status = online
@@ -306,7 +307,8 @@ async function historyList(d) {
 }
 async function exportCopy(d, item) {
   const folder = Blockbench.pickDirectory({
-    title: 'Choose an allowed destination folder',
+    title: 'Choose a destination within the working directory',
+    startpath: workingDirectory(),
   })
   if (!folder) return
   const file = path.join(

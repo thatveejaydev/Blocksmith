@@ -6,7 +6,7 @@ Standalone local MCP server and desktop plugin for Blockbench. The artist or ass
 
 1. Keep the folder in a fixed location. Use Node.js 22 or newer. Run `npm ci` in this folder for a fresh install. The ZIP includes the built plugin. Run `npm run build` after changing plugin sources.
 2. Add a stdio MCP server named `blocksmith`. Use `node` and one argument, the absolute path to src/server/index.js. Adjust the path below if the folder moved. Start the client so the server creates its per-user pairing key.
-3. In desktop Blockbench, open Plugins, choose Load Plugin from File and select `dist/blocksmith.js`. Use the **Blocksmith** panel to allow the folder containing your projects and outputs. Access starts with no allowed folders. Only allow trusted local folders.
+3. In desktop Blockbench, open Plugins, choose Load Plugin from File and select `dist/blocksmith.js`. Open **Blocksmith ? Project ? Working directory**. Choose a trusted local folder if no model is saved.
 4. Check `bb_status` for a connection. Open a .bbmodel through Blocksmith. Existing unrelated tabs are left alone. To use an already open unmanaged file, save your work and close that tab first.
 
 ```json
@@ -30,25 +30,27 @@ The default loopback port is 9394. To change it, set BLOCKSMITH_PORT in the clie
 - `scripts/build.js` assembles the plugin. Run `npm run build` to regenerate `dist/blocksmith.js`.
 - `test/` contains the unit, live and stress tests. Run `npm test` for the unit suite.
 
-## Workspace discovery
+## Working directory
 
-Call bb_status before choosing where to generate files. A connected 0.0.1 plugin returns **workspace**, the first allowed directory passing the local write-access check, and **allowedFolders**, all currently accessible directory grants in panel order. Paths are absolute and canonical. Missing directories are skipped. The write check is advisory and does not guarantee a later save will succeed.
+Each saved project defaults to the folder containing its model. **Change folder** lets you select a parent directory if textures or exports need to live alongside the model folder. Blocksmith remembers the choice by model path. Use Save As to move a model. Switching tabs changes which directory Blocksmith can access, including its subfolders. Projects stored together share access to that folder.
 
-Create a fresh subfolder there for the model, its linked PNGs, renders and exports. Discovery does not grant access or create folders. A null workspace means there is no verified destination. If the list is empty, allow a project folder in the Blocksmith panel. Disconnected sessions do not advertise cached grants.
+For an unsaved tab, choose a folder and save the model inside it to keep that choice. With no tab open, choose a folder to open your first model through MCP. Previous global folder settings are ignored.
 
-When upgrading, save work and restart Blockbench and all clients sharing the Blocksmith server. An older plugin may omit both fields. An older server may return a workspaceIssue through the new plugin.
+Call bb_status before generating files. **workspace** is the active working directory after a local write check, or null if no writable directory is available. For a new model, create a dedicated subfolder there and keep its .bbmodel, linked PNGs, renders and exports together. Opening the model makes that subfolder its default working directory.
+
+After upgrading, restart Blockbench and all clients sharing the Blocksmith server.
 
 ## Artist dashboard
 
 Save open work before reloading the plugin or restarting Blockbench. Restart the MCP clients so the server that owns the port also runs 0.0.1. Plugin reloads clear in-memory project handles and references. Reopen saved files through Blocksmith to manage them again.
 
-The panel remembers the last tab. **Instruct** holds the selection and queue. **Project** contains AI protection, references, snapshots and revision history. **Activity** groups consecutive matching requests by caller and shows the error count. Click the project name to collapse details or the sliders icon to manage allowed folders.
+The panel remembers the last tab. **Instruct** holds the selection and queue. **Project** contains AI protection, the working directory, references, snapshots and revision history. **Activity** groups consecutive matching requests by caller and shows the error count. Click the project name to collapse details or the sliders icon to manage connection settings.
 
 - **Sessions** opens when you click the connection status and shows the last caller, client name and version, recent activity and a short session ID. Expand the list to label or block a session. Blocking denies its editor calls until allowed again and leaves the transport available for other clients. A new process gets a new session ID. Disconnect stops all bridge access. Idle means no Blocksmith request is executing. The panel cannot observe work done outside Blockbench.
 - **Model** is client-reported only if the client provides a model string in its experimental blocksmith capability under model, or tool call metadata under blocksmith/model. These are optional Blocksmith conventions. Without this information, the panel says Not reported. Set a manual label in the session list or supply BLOCKSMITH_MODEL_LABEL in the stdio environment. Labels are marked and do not verify the underlying model.
 - **References** accepts up to eight PNGs per scope, up to 8 MiB each. Add images without a managed tab to share them across the session. Images added on a managed tab are scoped to its logical project and take precedence. Click to enlarge, edit labels inline, replace or remove. Images are in memory only. Use bb_inspect with section reference for the list and pass target as an ID or unique label plus pixels true for one image. Omit target for the first image.
-- **History** records counts, client labels and isometric preview images where available. Compare two previews, export to an allowed folder, or open a recovered copy without overwriting the live project. Preview framing is automatic per version. Earlier history entries can lack thumbnails. Snapshot saves the live project including unsaved edits to the local recovery store. Manual snapshots remain until archived or removed. History metadata stays on disk. The activity list keeps the last 30 events in memory.
-- **Appearance** follows the Blockbench theme. Use the settings section for allowed folders and connection details.
+- **History** records counts, client labels and isometric preview images where available. Compare two previews, export within the working directory, or open a recovered copy without overwriting the live project. Preview framing is automatic per version. Earlier history entries can lack thumbnails. Snapshot saves the live project including unsaved edits to the local recovery store. Manual snapshots remain until archived or removed. History metadata stays on disk. The activity list keeps the last 30 events in memory.
+- **Appearance** follows the Blockbench theme. Use the settings section for connection details.
 
 ## AI protection
 
@@ -70,7 +72,7 @@ When a claiming session disconnects, check **Interrupted** before marking work c
 
 | Tool | Use |
 | --- | --- |
-| bb_status | Connection, workspace, allowed folders, managed tabs, handles, revisions, watch and dirty status. Inactive tabs show their last audited state. |
+| bb_status | Connection, active working directory, managed tabs, handles, revisions, watch and dirty status. Inactive tabs show their last audited state. |
 | bb_open | Supply path or project. A known path checks disk again. Optional watch defaults off on first open. |
 | bb_refresh | Supply project and optionally revision or watch. Returns unchanged, applied or conflict. |
 | bb_instructions | On manual request, list pending entries on the active managed project. Use action `claim` with `ids` and the listed revision before editing. After verifying the result, send `complete` or `fail` with the returned `claim` token and the corresponding IDs. Include a reason for failures. |
@@ -92,6 +94,6 @@ History lives in %USERPROFILE%/.blocksmith/history. Each source has a hashed dir
 
 ## Disable or remove
 
-Disconnect, remove the MCP registration and uninstall Blocksmith from Plugins. Remove its allowed folders through the panel before uninstalling if desired. With all clients stopped, optionally archive and remove the private .blocksmith directory. Doing so discards backups and the pairing key.
+Disconnect, remove the MCP registration and uninstall Blocksmith from Plugins. With all clients stopped, optionally archive and remove the private .blocksmith directory. Doing so discards backups and the pairing key.
 
 See [verification and limits](VERIFICATION.md) before using the preview with important work.

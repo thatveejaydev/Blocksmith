@@ -21,7 +21,6 @@ const plugin = path.resolve('dist/blocksmith.js')
 console.log(
   root,
   await run(`(async()=>{
- localStorage.setItem('blocksmith_roots',JSON.stringify([${JSON.stringify(root)}]))
  localStorage.setItem('blocksmith_port','${port}')
  await new Plugin().loadFromFile({path:${JSON.stringify(plugin)}},false)
  return [Blockbench.version,!!Interface.Panels.blocksmith]
@@ -34,9 +33,8 @@ for (let i = 0; i < 20; i++) {
 assert.ok((await call('status')).connected)
 const panel = 'Interface.Panels.blocksmith.inside_vue'
 const file = path.join(root, '車 test.bbmodel')
-const original = await call('status')
-assert.equal(original.workspace, fs.realpathSync(root))
-assert.deepEqual(original.allowedFolders, [original.workspace])
+assert.equal((await call('status')).workspace, null)
+await call('open', { path: file }, 'blocked_path')
 const other = path.join(root, 'other folder')
 fs.mkdirSync(other)
 async function allow(folder) {
@@ -45,21 +43,14 @@ async function allow(folder) {
   )
 }
 await allow(other)
-const multiple = await call('status')
-assert.deepEqual(multiple.allowedFolders, [
-  original.workspace,
-  fs.realpathSync(other),
-])
-assert.equal(multiple.workspace, original.workspace)
-await run(panel + ".action('remove',0)")
+assert.equal(await run(panel + ".ui.error"), "")
 assert.equal((await call('status')).workspace, fs.realpathSync(other))
-await run(panel + ".action('remove',0)")
-const empty = await call('status')
-assert.equal(empty.workspace, null)
-assert.deepEqual(empty.allowedFolders, [])
-await call('open', { path: file }, 'blocked_path')
 await allow(root)
-assert.equal((await call('status')).workspace, original.workspace)
+assert.equal((await call('status')).workspace, fs.realpathSync(root))
+assert.equal(
+  await run(`(async()=>{const api=Filesystem, old=api.showFileInFolder;let shown;try{api.showFileInFolder=p=>shown=p;await ${panel}.action('showFolder');return shown}finally{api.showFileInFolder=old}})()`),
+  root,
+)
 console.log('workspace discovery passed')
 const colors = await run(
   `['red','green','blue'].map(color=>{const c=document.createElement('canvas');c.width=c.height=16;const ctx=c.getContext('2d');ctx.fillStyle=color;ctx.fillRect(0,0,16,16);return c.toDataURL()})`,
@@ -140,6 +131,22 @@ function write(i, linked = false, format = 'free') {
 }
 write(1)
 const opened = await call('open', { path: file })
+assert.equal((await call('status')).workspace, fs.realpathSync(root))
+const nested = path.join(other, 'nested.bbmodel')
+fs.copyFileSync(file, nested)
+const nestedTab = await call('open', { path: nested })
+assert.equal((await call('status')).workspace, fs.realpathSync(other))
+await call('open', { path: file }, 'blocked_path')
+await allow(root)
+await call('open', { project: opened.project })
+await allow(other)
+assert.equal((await call('status')).workspace, fs.realpathSync(root))
+await call('open', { project: nestedTab.project })
+assert.equal((await call('status')).workspace, fs.realpathSync(root))
+await allow(other)
+await run('Project.close(true)')
+await call('open', { project: opened.project })
+assert.equal((await call('status')).workspace, fs.realpathSync(root))
 console.log('opened', opened.counts)
 const { project, revision } = opened
 assert.ok(project)
@@ -249,12 +256,14 @@ await first.close()
 await wait(3200)
 assert.equal((await call('status')).active, reopened.project)
 console.log('host failover passed')
+await run(panel + ".toggleDrawer('sessions')")
 
 assert.ok(
   await run(
     "document.querySelector('.blocksmith-dashboard').innerText.includes('test-model')",
   ),
 )
+await run(panel + ".switchTab('Project')")
 const attach = async (names) =>
   run(
     `${panel}.attach({target:{files:${JSON.stringify(names)}.map((name,i)=>new File([Uint8Array.from(atob(${JSON.stringify(colors)}[i].split(',')[1]),c=>c.charCodeAt(0))],name+'.png',{type:'image/png'}))}})`,
