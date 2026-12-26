@@ -43,12 +43,14 @@ async function allow(folder) {
   )
 }
 await allow(other)
-assert.equal(await run(panel + ".ui.error"), "")
+assert.equal(await run(panel + '.ui.error'), '')
 assert.equal((await call('status')).workspace, fs.realpathSync(other))
 await allow(root)
 assert.equal((await call('status')).workspace, fs.realpathSync(root))
 assert.equal(
-  await run(`(async()=>{const api=Filesystem, old=api.showFileInFolder;let shown;try{api.showFileInFolder=p=>shown=p;await ${panel}.action('showFolder');return shown}finally{api.showFileInFolder=old}})()`),
+  await run(
+    `(async()=>{const api=Filesystem, old=api.showFileInFolder;let shown;try{api.showFileInFolder=p=>shown=p;await ${panel}.action('showFolder');return shown}finally{api.showFileInFolder=old}})()`,
+  ),
   root,
 )
 console.log('workspace discovery passed')
@@ -202,7 +204,27 @@ for (let i = 2; i <= 1 + Number(process.env.UPDATES || 10); i++) {
 console.log('reloads passed', process.env.UPDATES || 10)
 assert.notDeepEqual(before, await shot('after'))
 const originalFrame = (await call('render', { project, width: 320 })).frames[0]
-await call('render', { project, revision }, 'stale_revision')
+const stale = await call('render', { project, revision }, 'stale_revision')
+assert.ok(stale.error.details.revision)
+assert.notEqual(stale.error.details.revision, revision)
+// Validation details must survive the server, plugin and client round trip.
+const invalid = path.join(root, 'invalid.bbmodel')
+fs.writeFileSync(
+  invalid,
+  JSON.stringify({
+    meta: { model_format: 'free' },
+    elements: [
+      {
+        name: 'box',
+        uuid: uuid(),
+        faces: { north: { texture: 5 }, south: { texture: 6 } },
+      },
+    ],
+  }),
+)
+const rejected = await call('open', { path: invalid }, 'missing_dependency')
+assert.equal(rejected.error.details.total, 2)
+assert.equal(rejected.error.details.problems.length, 2)
 assert.equal((await call('refresh', { project })).status, 'unchanged')
 const poses = await call('render', {
   project,
@@ -301,7 +323,10 @@ assert.deepEqual(meta.references[1].purposes, ['General reference'])
 const initial = await call('status')
 assert.equal(initial.referenceBoard.state, 'initial')
 assert.deepEqual(initial.referenceBoard.items, meta.references)
-assert.deepEqual(initial.referenceBoard.previewIds, meta.references.map(r => r.id))
+assert.deepEqual(
+  initial.referenceBoard.previewIds,
+  meta.references.map((r) => r.id),
+)
 assert.equal(initial.images.length, 2)
 const repeat = await call('open', { project: reopened.project })
 assert.equal(repeat.referenceBoard.state, 'unchanged')
@@ -310,14 +335,17 @@ const observer = await client(port, 'observer')
 try {
   await wait(600)
   const seen = await observer.callTool({ name: 'bb_status', arguments: {} })
-  assert.equal(seen.content.filter(part => part.type === 'image').length, 2)
+  assert.equal(seen.content.filter((part) => part.type === 'image').length, 2)
 } finally {
   await observer.close()
 }
 // A hidden modal still accepts programmatic clicks while blocking the entire app.
 const editSide = async () => {
-  await run(`document.querySelectorAll('.blocksmith-pictures .blocksmith-card')[1].querySelector('button').click();true`)
-  assert.ok(await run(`(() => {
+  await run(
+    `document.querySelectorAll('.blocksmith-pictures .blocksmith-card')[1].querySelector('button').click();true`,
+  )
+  assert.ok(
+    await run(`(() => {
     const dialog = document.querySelector('.blocksmith-editor[open]')
     if (!dialog || !dialog.contains(document.activeElement)) return false
     const box = dialog.getBoundingClientRect()
@@ -334,14 +362,22 @@ const editSide = async () => {
       const r = el.getBoundingClientRect()
       return r.width && r.height && document.elementFromPoint(r.x+r.width/2, r.y+r.height/2) === el
     })
-  })()`), 'Reference editor must be visible, focused and interactive')
+  })()`),
+    'Reference editor must be visible, focused and interactive',
+  )
 }
 const editorClosed = async () => {
   await wait(100)
-  assert.ok(await run(`!document.querySelector('.blocksmith-editor[open]') && !${panel}.pictureDraft`))
+  assert.ok(
+    await run(
+      `!document.querySelector('.blocksmith-editor[open]') && !${panel}.pictureDraft`,
+    ),
+  )
 }
 await editSide()
-await run("document.querySelector('.blocksmith-editor button:last-child').click();true")
+await run(
+  "document.querySelector('.blocksmith-editor button:last-child').click();true",
+)
 await editorClosed()
 await editSide()
 await run.escape()
@@ -349,17 +385,33 @@ await editorClosed()
 await editSide()
 await run(`document.querySelector('.blocksmith-purposes input').click();true`)
 const views = '.blocksmith-purpose-group[aria-label="Views"] input'
-assert.deepEqual(await run(`[...document.querySelectorAll('${views}')].map(el => el.value)`), [
-  'Front view', 'Back view', 'Left view', 'Right view', 'Top view', 'Bottom view',
-  'Front three-quarter view', 'Rear three-quarter view', 'Side view', 'Isometric view',
-])
+assert.deepEqual(
+  await run(`[...document.querySelectorAll('${views}')].map(el => el.value)`),
+  [
+    'Front view',
+    'Back view',
+    'Left view',
+    'Right view',
+    'Top view',
+    'Bottom view',
+    'Front three-quarter view',
+    'Rear three-quarter view',
+    'Side view',
+    'Isometric view',
+  ],
+)
 await run(`document.querySelector('${views}[value="Top view"]').click();true`)
 await run(`Object.assign(${panel}.pictureDraft, {
   name:'Side', custom:'Head design, Armor details', notes:'Ignore the wheels.'
 });document.querySelector('.blocksmith-editor button.on').click();true`)
 await editorClosed()
 const edited = (await call('inspect', { section: 'reference' })).references[1]
-assert.deepEqual(edited.purposes, ['Overall silhouette', 'Top view', 'Head design', 'Armor details'])
+assert.deepEqual(edited.purposes, [
+  'Overall silhouette',
+  'Top view',
+  'Head design',
+  'Armor details',
+])
 assert.equal(edited.notes, 'Ignore the wheels.')
 const guidance = await call('status')
 assert.equal(guidance.referenceBoard.state, 'changed')
@@ -400,7 +452,9 @@ assert.equal(
   await run("document.querySelectorAll('dialog.blocksmith-zoom img').length"),
   2,
 )
-await run("document.querySelector('dialog.blocksmith-zoom button').click();true")
+await run(
+  "document.querySelector('dialog.blocksmith-zoom button').click();true",
+)
 console.log('snapshots and comparison passed')
 await run(panel + ".action('history')")
 await wait(200)
@@ -447,7 +501,9 @@ assert.equal(reopenedBoard.images.length, 1)
 const restored = await call('inspect', { section: 'reference', pixels: true })
 assert.deepEqual(restored.references, [edited])
 assert.equal(restored.images[0].toString('base64'), colors[1].split(',')[1])
-await run(`${panel}.ui.replacing={key:${panel}.ui.scope,id:${panel}.ui.pictures[0].uuid};true`)
+await run(
+  `${panel}.ui.replacing={key:${panel}.ui.scope,id:${panel}.ui.pictures[0].uuid};true`,
+)
 await attach(['Replacement'])
 const changed = await call('refresh', { project: reopenedBoard.project })
 assert.equal(changed.referenceBoard.state, 'changed')
@@ -475,9 +531,13 @@ await run(`(async () => {
 })()`)
 const mixed = await call('status')
 assert.deepEqual(mixed.referenceBoard.items[0], edited)
-assert.deepEqual(mixed.referenceBoard.items.map(r => r.label), ['Side', 'Detail', 'Pose', 'Shape'])
+assert.deepEqual(
+  mixed.referenceBoard.items.map((r) => r.label),
+  ['Side', 'Detail', 'Pose', 'Shape'],
+)
 assert.equal(mixed.images.length, 4)
-for (const image of mixed.images) assert.equal(image.subarray(1, 4).toString(), 'PNG')
+for (const image of mixed.images)
+  assert.equal(image.subarray(1, 4).toString(), 'PNG')
 assert.equal(mixed.images[0].readUInt32BE(16), 12)
 console.log('reference board persistence and image formats passed')
 

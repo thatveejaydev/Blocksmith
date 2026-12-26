@@ -148,7 +148,12 @@ function fingerprint() {
 }
 function audit(d) {
   if (!d || d.tab !== Project)
-    fail('inactive_project', 'Focus the managed tab first')
+    throw Object.assign(
+      Error(
+        'The project tab is not focused. Focus it with bb_open using its project handle.',
+      ),
+      { code: 'inactive_project', details: { project: d?.handle } },
+    )
   if (Project.save_path !== d.source) fail('source_changed')
   const h = fingerprint()
   if (h !== d.live) {
@@ -187,9 +192,44 @@ function summary(d) {
       : {}),
   }
 }
+function failStale(d, revision) {
+  throw Object.assign(
+    Error(
+      `Revision ${revision} is stale. The project is now at ${d.revision}.`,
+    ),
+    {
+      code: 'stale_revision',
+      details: { project: d.handle, revision: d.revision },
+    },
+  )
+}
+function failUnknownProject(handle) {
+  const projects = [...docs.values()].map((d) => ({
+    project: d.handle,
+    name: d.tab.name,
+    path: d.source,
+  }))
+  throw Object.assign(
+    Error(
+      (handle
+        ? `Unknown project: ${handle}.`
+        : 'The focused tab is not a managed project.') +
+        (projects.length
+          ? ' Managed projects are listed in details. Focus one with bb_open using its project handle.'
+          : ' No managed projects are open.'),
+    ),
+    { code: 'unknown_project', details: { projects } },
+  )
+}
+// Names what blocks a tab replacement, or returns nothing when it is free.
+function busyReason() {
+  if (Undo.current_save) return 'An edit is in progress in Blockbench'
+  if (Project.locked) return 'The project is locked in Blockbench'
+  if (Project.EditSession) return 'A Blockbench edit session is active'
+}
 function guard(d, a) {
   audit(d)
-  if (a.revision && a.revision !== d.revision) fail('stale_revision')
+  if (a.revision && a.revision !== d.revision) failStale(d, a.revision)
 }
 function checkpoint() {
   if (context && (context.cancelled || Date.now() > context.deadline))
@@ -316,7 +356,7 @@ async function sync(d, a, source = d?.source, backup = false, created = null) {
     ? await ioAt(created.workspace, 'stable', source)
     : await stable(source)
   checkpoint()
-  if (Project !== active) fail('busy')
+  if (Project !== active) fail('busy', 'Active tab changed')
   let state
   if (d) {
     guard(d, a)
@@ -337,7 +377,8 @@ async function sync(d, a, source = d?.source, backup = false, created = null) {
       })
       return { ...summary(d), status: 'conflict' }
     }
-    if (Undo.current_save || Project.locked || Project.EditSession) fail('busy')
+    const blocker = busyReason()
+    if (blocker) fail('busy', blocker)
     state = capture()
     if (backup)
       await saveHistory(source, compiled(), 'manual', snapshotInfo('Artist'))
@@ -374,19 +415,22 @@ async function sync(d, a, source = d?.source, backup = false, created = null) {
       else if (e.code !== 'invalid_operation') throw e
     }
     ensureRunning()
-    if (Project !== tab) fail('busy')
+    if (Project !== tab) fail('busy', 'Active tab changed')
     if (Undo.current_save || !tab.saved || fingerprint() !== live)
       fail('staging_edited')
     checkpoint()
     if (d) {
-      if (!d.tab.select()) fail('busy')
+      if (!d.tab.select())
+        fail('busy', 'Blockbench could not focus the current project tab')
       guard(d, { revision: previous })
       if ((d.dirty && !backup) || Undo.current_save) fail('dirty_project')
-      if (!tab.select()) fail('busy')
+      if (!tab.select())
+        fail('busy', 'Blockbench could not focus the updated project tab')
     }
     if (d) {
       const index = ModelProject.all.indexOf(d.tab)
-      if (!(await d.tab.close(true))) fail('busy')
+      if (!(await d.tab.close(true)))
+        fail('busy', 'Blockbench could not close the previous project tab')
       ModelProject.all.splice(ModelProject.all.indexOf(tab), 1)
       ModelProject.all.splice(index, 0, tab)
     } else d = { handle: id(), watch: a.watch || false }
@@ -474,7 +518,8 @@ async function dispatch(name, a) {
       // An older host can remain alive until the last client exits.
       return {
         workspace: null,
-        workspaceIssue: 'Restart Blocksmith server to verify the working directory',
+        workspaceIssue:
+          'Restart Blocksmith server to verify the working directory',
       }
     })
     const active = current()
@@ -487,7 +532,9 @@ async function dispatch(name, a) {
       version: '0.0.1',
       blockbench: Blockbench.version,
       workspace: folders.workspace,
-      ...(folders.workspaceIssue ? { workspaceIssue: folders.workspaceIssue } : {}),
+      ...(folders.workspaceIssue
+        ? { workspaceIssue: folders.workspaceIssue }
+        : {}),
       active: active?.handle,
       ...(refCount ? { references: refCount } : {}),
       tabs: [...docs.values()].map(summary),
@@ -498,7 +545,7 @@ async function dispatch(name, a) {
   }
   if (name === 'bb_inspect' && a.section === 'reference') return reference(a)
   let d = a.project ? docs.get(a.project) : current()
-  if (a.project && !d) fail('unknown_project')
+  if (a.project && !d) failUnknownProject(a.project)
   if (name === 'bb_create') {
     const active = Project
     const workspace = workingDirectory()
@@ -509,7 +556,9 @@ async function dispatch(name, a) {
         : workspace
     const created = await ioAt(parent, 'create', a.name, a.format || 'free')
     try {
-      if (active !== Project || workspace !== workingDirectory()) fail('busy')
+      if (active !== Project) fail('busy', 'Active tab changed')
+      if (workspace !== workingDirectory())
+        fail('busy', 'Working directory changed')
       const opened = await sync(null, a, created.path, false, created)
       docs.get(opened.project).creationRoot = parent
       return { ...opened, ...created }
@@ -545,10 +594,11 @@ async function dispatch(name, a) {
         'unmanaged_tab',
         'Close the existing tab before opening through Blocksmith',
       )
-    if (d && !d.tab.select()) fail('busy')
+    if (d && !d.tab.select())
+      fail('busy', 'Blockbench could not focus the project tab')
     return sync(d, a, p)
   }
-  if (!d) fail('unknown_project')
+  if (!d) failUnknownProject()
   if (name === 'bb_refresh') {
     if (a.watch === false) d.watch = false
     try {

@@ -287,7 +287,12 @@ function fingerprint() {
 }
 function audit(d) {
   if (!d || d.tab !== Project)
-    fail('inactive_project', 'Focus the managed tab first')
+    throw Object.assign(
+      Error(
+        'The project tab is not focused. Focus it with bb_open using its project handle.',
+      ),
+      { code: 'inactive_project', details: { project: d?.handle } },
+    )
   if (Project.save_path !== d.source) fail('source_changed')
   const h = fingerprint()
   if (h !== d.live) {
@@ -326,9 +331,44 @@ function summary(d) {
       : {}),
   }
 }
+function failStale(d, revision) {
+  throw Object.assign(
+    Error(
+      `Revision ${revision} is stale. The project is now at ${d.revision}.`,
+    ),
+    {
+      code: 'stale_revision',
+      details: { project: d.handle, revision: d.revision },
+    },
+  )
+}
+function failUnknownProject(handle) {
+  const projects = [...docs.values()].map((d) => ({
+    project: d.handle,
+    name: d.tab.name,
+    path: d.source,
+  }))
+  throw Object.assign(
+    Error(
+      (handle
+        ? `Unknown project: ${handle}.`
+        : 'The focused tab is not a managed project.') +
+        (projects.length
+          ? ' Managed projects are listed in details. Focus one with bb_open using its project handle.'
+          : ' No managed projects are open.'),
+    ),
+    { code: 'unknown_project', details: { projects } },
+  )
+}
+// Names what blocks a tab replacement, or returns nothing when it is free.
+function busyReason() {
+  if (Undo.current_save) return 'An edit is in progress in Blockbench'
+  if (Project.locked) return 'The project is locked in Blockbench'
+  if (Project.EditSession) return 'A Blockbench edit session is active'
+}
 function guard(d, a) {
   audit(d)
-  if (a.revision && a.revision !== d.revision) fail('stale_revision')
+  if (a.revision && a.revision !== d.revision) failStale(d, a.revision)
 }
 function checkpoint() {
   if (context && (context.cancelled || Date.now() > context.deadline))
@@ -455,7 +495,7 @@ async function sync(d, a, source = d?.source, backup = false, created = null) {
     ? await ioAt(created.workspace, 'stable', source)
     : await stable(source)
   checkpoint()
-  if (Project !== active) fail('busy')
+  if (Project !== active) fail('busy', 'Active tab changed')
   let state
   if (d) {
     guard(d, a)
@@ -476,7 +516,8 @@ async function sync(d, a, source = d?.source, backup = false, created = null) {
       })
       return { ...summary(d), status: 'conflict' }
     }
-    if (Undo.current_save || Project.locked || Project.EditSession) fail('busy')
+    const blocker = busyReason()
+    if (blocker) fail('busy', blocker)
     state = capture()
     if (backup)
       await saveHistory(source, compiled(), 'manual', snapshotInfo('Artist'))
@@ -513,19 +554,22 @@ async function sync(d, a, source = d?.source, backup = false, created = null) {
       else if (e.code !== 'invalid_operation') throw e
     }
     ensureRunning()
-    if (Project !== tab) fail('busy')
+    if (Project !== tab) fail('busy', 'Active tab changed')
     if (Undo.current_save || !tab.saved || fingerprint() !== live)
       fail('staging_edited')
     checkpoint()
     if (d) {
-      if (!d.tab.select()) fail('busy')
+      if (!d.tab.select())
+        fail('busy', 'Blockbench could not focus the current project tab')
       guard(d, { revision: previous })
       if ((d.dirty && !backup) || Undo.current_save) fail('dirty_project')
-      if (!tab.select()) fail('busy')
+      if (!tab.select())
+        fail('busy', 'Blockbench could not focus the updated project tab')
     }
     if (d) {
       const index = ModelProject.all.indexOf(d.tab)
-      if (!(await d.tab.close(true))) fail('busy')
+      if (!(await d.tab.close(true)))
+        fail('busy', 'Blockbench could not close the previous project tab')
       ModelProject.all.splice(ModelProject.all.indexOf(tab), 1)
       ModelProject.all.splice(index, 0, tab)
     } else d = { handle: id(), watch: a.watch || false }
@@ -613,7 +657,8 @@ async function dispatch(name, a) {
       // An older host can remain alive until the last client exits.
       return {
         workspace: null,
-        workspaceIssue: 'Restart Blocksmith server to verify the working directory',
+        workspaceIssue:
+          'Restart Blocksmith server to verify the working directory',
       }
     })
     const active = current()
@@ -626,7 +671,9 @@ async function dispatch(name, a) {
       version: '0.0.1',
       blockbench: Blockbench.version,
       workspace: folders.workspace,
-      ...(folders.workspaceIssue ? { workspaceIssue: folders.workspaceIssue } : {}),
+      ...(folders.workspaceIssue
+        ? { workspaceIssue: folders.workspaceIssue }
+        : {}),
       active: active?.handle,
       ...(refCount ? { references: refCount } : {}),
       tabs: [...docs.values()].map(summary),
@@ -637,7 +684,7 @@ async function dispatch(name, a) {
   }
   if (name === 'bb_inspect' && a.section === 'reference') return reference(a)
   let d = a.project ? docs.get(a.project) : current()
-  if (a.project && !d) fail('unknown_project')
+  if (a.project && !d) failUnknownProject(a.project)
   if (name === 'bb_create') {
     const active = Project
     const workspace = workingDirectory()
@@ -648,7 +695,9 @@ async function dispatch(name, a) {
         : workspace
     const created = await ioAt(parent, 'create', a.name, a.format || 'free')
     try {
-      if (active !== Project || workspace !== workingDirectory()) fail('busy')
+      if (active !== Project) fail('busy', 'Active tab changed')
+      if (workspace !== workingDirectory())
+        fail('busy', 'Working directory changed')
       const opened = await sync(null, a, created.path, false, created)
       docs.get(opened.project).creationRoot = parent
       return { ...opened, ...created }
@@ -684,10 +733,11 @@ async function dispatch(name, a) {
         'unmanaged_tab',
         'Close the existing tab before opening through Blocksmith',
       )
-    if (d && !d.tab.select()) fail('busy')
+    if (d && !d.tab.select())
+      fail('busy', 'Blockbench could not focus the project tab')
     return sync(d, a, p)
   }
-  if (!d) fail('unknown_project')
+  if (!d) failUnknownProject()
   if (name === 'bb_refresh') {
     if (a.watch === false) d.watch = false
     try {
@@ -1681,7 +1731,9 @@ function updatePanel(d) {
     ui.notice = ''
   }
   ui.project = Project?.name || 'No active project'
-  ui.protection = d?.protection || (Project?.save_path ? loadProtection(Project.save_path) : [])
+  ui.protection =
+    d?.protection ||
+    (Project?.save_path ? loadProtection(Project.save_path) : [])
   if (d) updateInstructions(d)
   ui.stats = Project
     ? [
@@ -1704,7 +1756,8 @@ function updatePanel(d) {
     !!Project &&
     (!Project.saved || Texture.all.some((t) => !t.saved) || !!d?.dirty)
   ui.referenceIssue = d?.referenceIssue || ''
-  ui.scope = handle && (refs.has(handle) || !refs.has('session')) ? handle : 'session'
+  ui.scope =
+    handle && (refs.has(handle) || !refs.has('session')) ? handle : 'session'
   ui.pictures = refs.get(ui.scope) || []
 }
 function referenceMetadata({ uuid, name, purposes, notes }) {
@@ -1712,7 +1765,7 @@ function referenceMetadata({ uuid, name, purposes, notes }) {
 }
 function reference(a) {
   const d = a.project ? docs.get(a.project) : current()
-  if (a.project && !d) fail('unknown_project')
+  if (a.project && !d) failUnknownProject(a.project)
   if (d) guard(d, a)
   const scope = d && refs.has(d.handle) ? d.handle : 'session'
   const list = refs.get(scope) || []
@@ -1735,7 +1788,10 @@ async function referencePreview(pic) {
   const image = new Image()
   image.src = 'data:image/png;base64,' + pic.data
   await image.decode()
-  const scale = Math.min(1, 384 / Math.max(image.naturalWidth, image.naturalHeight))
+  const scale = Math.min(
+    1,
+    384 / Math.max(image.naturalWidth, image.naturalHeight),
+  )
   const canvas = document.createElement('canvas')
   canvas.width = Math.max(1, Math.round(image.naturalWidth * scale))
   canvas.height = Math.max(1, Math.round(image.naturalHeight * scale))
@@ -1753,14 +1809,23 @@ async function addReferenceContext(result, client) {
   const last = deliveries?.get(key)
   if (!list.length && !last) return
   const items = list.map(referenceMetadata)
-  const assets = list.map(pic => {
-    if (!referenceAssets.has(pic)) referenceAssets.set(pic, { digest: hash(pic.data) })
+  const assets = list.map((pic) => {
+    if (!referenceAssets.has(pic))
+      referenceAssets.set(pic, { digest: hash(pic.data) })
     return referenceAssets.get(pic)
   })
-  const version = hash(JSON.stringify([scope, items, assets.map(a => a.digest)]))
+  const version = hash(
+    JSON.stringify([scope, items, assets.map((a) => a.digest)]),
+  )
   const board = {
-    scope, version, items,
-    state: !last ? 'initial' : last.version === version ? 'unchanged' : 'changed',
+    scope,
+    version,
+    items,
+    state: !last
+      ? 'initial'
+      : last.version === version
+        ? 'unchanged'
+        : 'changed',
     previewIds: [],
   }
   const sent = new Map()
@@ -1783,53 +1848,63 @@ async function addReferenceContext(result, client) {
   result.referenceBoard = board
   result.images = images
   if (context?.cancelled || !client || !online) return
-  if (!deliveries) referenceDeliveries.set(client, deliveries = new WeakMap())
+  if (!deliveries) referenceDeliveries.set(client, (deliveries = new WeakMap()))
   deliveries.set(key, { version, sent })
 }
 const referencePurposeGroups = {
   'Form and pose': [
-    'Overall silhouette', 'Proportions',
-    'Shape and geometry', 'Design details',
+    'Overall silhouette',
+    'Proportions',
+    'Shape and geometry',
+    'Design details',
     'Animation and pose',
   ],
-  Appearance: [
-    'Color palette', 'Art style',
-    'Materials', 'Texture style',
-  ],
+  Appearance: ['Color palette', 'Art style', 'Materials', 'Texture style'],
   Views: [
-    'Front view', 'Back view',
-    'Left view', 'Right view',
-    'Top view', 'Bottom view',
-    'Front three-quarter view', 'Rear three-quarter view',
-    'Side view', 'Isometric view',
+    'Front view',
+    'Back view',
+    'Left view',
+    'Right view',
+    'Top view',
+    'Bottom view',
+    'Front three-quarter view',
+    'Rear three-quarter view',
+    'Side view',
+    'Isometric view',
   ],
 }
 const referencePurposes = Object.values(referencePurposeGroups).flat()
 async function changeReferences(key, modify) {
   ui.error = ''
   try {
-    await enqueue(async () => {
-      const d = current()
-      if (key !== 'session' && d?.handle !== key) fail('Active project changed')
-      const before = refs.get(key) || []
-      const list = [...before]
-      modify(list)
-      if (list.length > 8) fail('Maximum eight references per scope')
-      if (key !== 'session') {
-        if (d.referenceIssue) fail(d.referenceIssue)
-        const result = await io('references', d.source, {
-          version: d.referenceVersion,
-          // Metadata edits do not need to retransmit up to 64 MiB of PNGs.
-          list: list.map(({ data, ...row }) =>
-            before.some(p => p.uuid === row.uuid && p.data === data)
-              ? row : { ...row, data }),
-        })
-        d.referenceVersion = result.version
-      }
-      if (list.length) refs.set(key, list)
-      else refs.delete(key)
-      updatePanel(current())
-    }, { deadline: Date.now() + 30000 })
+    await enqueue(
+      async () => {
+        const d = current()
+        if (key !== 'session' && d?.handle !== key)
+          fail('Active project changed')
+        const before = refs.get(key) || []
+        const list = [...before]
+        modify(list)
+        if (list.length > 8) fail('Maximum eight references per scope')
+        if (key !== 'session') {
+          if (d.referenceIssue) fail(d.referenceIssue)
+          const result = await io('references', d.source, {
+            version: d.referenceVersion,
+            // Metadata edits do not need to retransmit up to 64 MiB of PNGs.
+            list: list.map(({ data, ...row }) =>
+              before.some((p) => p.uuid === row.uuid && p.data === data)
+                ? row
+                : { ...row, data },
+            ),
+          })
+          d.referenceVersion = result.version
+        }
+        if (list.length) refs.set(key, list)
+        else refs.delete(key)
+        updatePanel(current())
+      },
+      { deadline: Date.now() + 30000 },
+    )
     return true
   } catch (e) {
     ui.error = e.message
@@ -1858,18 +1933,28 @@ async function referenceData(file) {
     fail('Choose a PNG, JPEG, WebP, GIF or BMP image')
 
   // Decode the first frame and keep the stored board and MCP payloads PNG-only.
-  const bitmap = await createImageBitmap(file).catch(() => fail(`Cannot decode ${file.name}`))
+  const bitmap = await createImageBitmap(file).catch(() =>
+    fail(`Cannot decode ${file.name}`),
+  )
   try {
     const canvas = document.createElement('canvas')
-    let scale = Math.min(1, Math.sqrt(16777216 / (bitmap.width * bitmap.height)),
-      16384 / Math.max(bitmap.width, bitmap.height))
+    let scale = Math.min(
+      1,
+      Math.sqrt(16777216 / (bitmap.width * bitmap.height)),
+      16384 / Math.max(bitmap.width, bitmap.height),
+    )
     while (true) {
       canvas.width = Math.max(1, Math.floor(bitmap.width * scale))
       canvas.height = Math.max(1, Math.floor(bitmap.height * scale))
-      canvas.getContext('2d').drawImage(bitmap, 0, 0, canvas.width, canvas.height)
-      const blob = await new Promise(resolve => canvas.toBlob(resolve, 'image/png'))
+      canvas
+        .getContext('2d')
+        .drawImage(bitmap, 0, 0, canvas.width, canvas.height)
+      const blob = await new Promise((resolve) =>
+        canvas.toBlob(resolve, 'image/png'),
+      )
       if (!blob) fail(`Cannot convert ${file.name}`)
-      if (blob.size <= limit) return Buffer.from(await blob.arrayBuffer()).toString('base64')
+      if (blob.size <= limit)
+        return Buffer.from(await blob.arrayBuffer()).toString('base64')
       scale *= Math.min(0.9, Math.sqrt(limit / blob.size))
     }
   } finally {
@@ -1894,14 +1979,19 @@ async function attach(event) {
     for (const file of files) {
       incoming.push({
         uuid: id(),
-        name: file.name.replace(/\.(png|jpe?g|webp|gif|bmp)$/i, '').slice(0, 60).trim() || 'Reference',
+        name:
+          file.name
+            .replace(/\.(png|jpe?g|webp|gif|bmp)$/i, '')
+            .slice(0, 60)
+            .trim() || 'Reference',
         purposes: ['General reference'],
         notes: '',
         data: await referenceData(file),
       })
     }
     if (handle !== current()?.handle) fail('Active project changed')
-    if (replace) return updatePicture(key, replace.id, { data: incoming[0].data })
+    if (replace)
+      return updatePicture(key, replace.id, { data: incoming[0].data })
     return changeReferences(key, (list) => list.push(...incoming))
   } catch (e) {
     ui.error = e.message

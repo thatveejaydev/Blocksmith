@@ -77,7 +77,9 @@ test('working directory follows tabs, first save and reopen', () => {
   assert.equal(get({ save_path: file }), tmp)
   const sibling = { save_path: path.join(root, 'another.bbmodel') }
   assert.equal(get(sibling), root)
-  assert.throws(() => choose(sibling, path.join(tmp, 'outside')), { code: 'blocked_path' })
+  assert.throws(() => choose(sibling, path.join(tmp, 'outside')), {
+    code: 'blocked_path',
+  })
   assert.equal(get(sibling), root)
   draft.save_path = sibling.save_path
   assert.equal(get(draft), root)
@@ -85,7 +87,13 @@ test('working directory follows tabs, first save and reopen', () => {
 test('workspace discovery accepts exactly one valid directory', async () => {
   const discover = (allowed) =>
     fileRequest({ op: 'workspaces', args: [], allowed, protectedPaths: [] })
-  for (const invalid of [[], [file], ['relative'], [path.join(tmp, 'missing')], [root, tmp]])
+  for (const invalid of [
+    [],
+    [file],
+    ['relative'],
+    [path.join(tmp, 'missing')],
+    [root, tmp],
+  ])
     assert.deepEqual(await discover(invalid), { workspace: null })
   assert.deepEqual(await discover([root]), { workspace: fs.realpathSync(root) })
   const reading = io('stable', file)
@@ -123,17 +131,30 @@ test('reference boards preserve metadata and reject stale changes and unsafe pat
     purposes: ['Proportions', 'Head design'],
     notes: 'Ignore wheels',
   }
-  const data = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII='
+  const data =
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII='
   const list = [{ ...row, data }]
   const { version } = await board({ version: null, list })
   assert.deepEqual(await board(), { version, list })
-  await assert.rejects(board({ version: null, list: [] }), { code: 'reference_conflict' })
-  await assert.rejects(board({ version, list: Array(9).fill(row) }), { code: 'invalid_references' })
+  await assert.rejects(board({ version: null, list: [] }), {
+    code: 'reference_conflict',
+  })
+  await assert.rejects(board({ version, list: Array(9).fill(row) }), {
+    code: 'invalid_references',
+  })
   const edited = { ...row, notes: 'Use wheels' }
   await board({ version, list: [edited] })
   assert.deepEqual((await board()).list, [{ ...edited, data }])
-  const manifest = path.join(workspace, 'references', 'model-Board', 'references.json')
-  fs.writeFileSync(manifest, JSON.stringify([{ ...row, file: '../outside.png' }]))
+  const manifest = path.join(
+    workspace,
+    'references',
+    'model-Board',
+    'references.json',
+  )
+  fs.writeFileSync(
+    manifest,
+    JSON.stringify([{ ...row, file: '../outside.png' }]),
+  )
   await assert.rejects(board(), { code: 'invalid_references' })
   const other = await io('create', 'JunctionBoard')
   fs.symlinkSync(tmp, path.join(other.workspace, 'references'), 'junction')
@@ -194,6 +215,15 @@ test('real stdio discovery, offline status, invalid calls and unauthenticated pe
     assert.equal(v.items.type, 'number')
     assert.equal(v.minItems, 3)
     assert.equal(v.maxItems, 3)
+  }
+  for (const { name, inputSchema, annotations } of tools) {
+    assert.equal(
+      annotations.readOnlyHint,
+      ['bb_status', 'bb_inspect'].includes(name),
+      name,
+    )
+    for (const [key, schema] of Object.entries(inputSchema.properties))
+      if (key !== 'codec') assert.ok(schema.description, name + '.' + key)
   }
   const bytes = Buffer.byteLength(JSON.stringify(tools))
   t.diagnostic(bytes + ' bytes')
@@ -357,6 +387,91 @@ test('specific validation errors in files.js', async () => {
     assert.match(e.message, /bad\.png/)
     return true
   })
+})
+
+test('one read reports every validation problem', async () => {
+  const dir = path.join(tmp, 'problems')
+  fs.mkdirSync(dir)
+  const p = path.join(dir, 'many.bbmodel')
+  const read = async (value) => {
+    fs.writeFileSync(p, JSON.stringify({ ...model, ...value }))
+    try {
+      await fileRequest({
+        op: 'stable',
+        args: [p],
+        allowed: [dir],
+        protectedPaths: [],
+      })
+    } catch (e) {
+      return e
+    }
+    assert.fail('expected a validation error')
+  }
+  const face = { texture: 7 }
+  let e = await read({
+    history: [1],
+    textures: [
+      { name: 'gone', uuid: 't-1', relative_path: 'gone.png' },
+      { name: 'out', uuid: 't-2', relative_path: '../out.png' },
+    ],
+    elements: [
+      { name: 'a', uuid: 'same', faces: { north: face, south: face } },
+      { name: 'b', uuid: 'same' },
+      { name: 'c', uuid: 'c', type: 'locator' },
+    ],
+  })
+  assert.equal(e.code, 'unsupported_asset')
+  assert.match(e.message, /history \(\+6 more problems\)$/)
+  assert.equal(e.details.total, 7)
+  assert.deepEqual(
+    e.details.problems.map((x) => x.code),
+    [
+      'unsupported_asset',
+      'missing_dependency',
+      'blocked_path',
+      'invalid_project',
+      'missing_dependency',
+      'missing_dependency',
+      'unsupported_asset',
+    ],
+  )
+  assert.match(e.details.problems[1].message, /"gone" linked file not found/)
+  // A single problem keeps its plain message.
+  e = await read({ elements: [{ name: 'a', uuid: 'a', faces: { up: face } }] })
+  assert.equal(e.code, 'missing_dependency')
+  assert.doesNotMatch(e.message, /more problem/)
+  assert.equal(e.details, undefined)
+  // The list is capped but the total is not.
+  e = await read({ elements: Array(80).fill({ name: 'x' }) })
+  assert.equal(e.details.total, 80)
+  assert.equal(e.details.problems.length, 50)
+})
+
+test('a linked texture that appears during the read is retried', async () => {
+  const dir = path.join(tmp, 'late')
+  fs.mkdirSync(dir)
+  const p = path.join(dir, 'late.bbmodel')
+  fs.writeFileSync(
+    p,
+    JSON.stringify({
+      ...model,
+      textures: [{ name: 'skin', uuid: 't', relative_path: 'skin.png' }],
+    }),
+  )
+  const reading = fileRequest({
+    op: 'stable',
+    args: [p],
+    allowed: [dir],
+    protectedPaths: [],
+  })
+  fs.writeFileSync(
+    path.join(dir, 'skin.png'),
+    Buffer.from(
+      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=',
+      'base64',
+    ),
+  )
+  assert.equal((await reading).deps.length, 2)
 })
 
 function makePluginEnv() {
@@ -561,8 +676,7 @@ function makePluginEnv() {
     context: null,
     online: true,
     refs: new Map(),
-    io: async (op) =>
-      op === 'workspaces' ? { workspace: null } : null,
+    io: async (op) => (op === 'workspaces' ? { workspace: null } : null),
     Blockbench: { version: '5.2.4' },
     Project: {
       uuid: 'tab-1',
@@ -1116,7 +1230,10 @@ test('dashboard remembers tabs, groups activity by caller and distinguishes inhe
   log('Render', 'B', true)
   log('Render', 'B')
   assert.equal(panel.computed.errors(), 3)
-  assert.deepEqual(Array.from(panel.computed.activity(), (g) => g.count), [1, 1, 2])
+  assert.deepEqual(
+    Array.from(panel.computed.activity(), (g) => g.count),
+    [1, 1, 2],
+  )
   ui.protection = [parent]
   const d = { handle: ui.instructionHandle }
   update(d)
@@ -1170,7 +1287,10 @@ test('history evicts old automatic revisions instead of blocking refreshes', asy
     // Eviction runs before each new snapshot. Only the index may grow past it.
     const index = fs
       .readdirSync(store)
-      .reduce((n, d) => n + fs.statSync(path.join(store, d, 'index.json')).size, 0)
+      .reduce(
+        (n, d) => n + fs.statSync(path.join(store, d, 'index.json')).size,
+        0,
+      )
     assert.ok(used() - index <= 6000)
     // A prepared snapshot is not history until the editor commits it.
     fs.writeFileSync(src, version('pending'))
@@ -1255,6 +1375,45 @@ function stagingEnv() {
   return { env, tab, d, staged, load }
 }
 
+test('stale, unknown and busy errors say what to act on', async () => {
+  const { env, d } = stagingEnv()
+  const { dispatch, docs } = env.__exports
+  const error = (name, args) =>
+    dispatch(name, args).then(
+      () => assert.fail('expected an error'),
+      (e) => e,
+    )
+  let e = await error('bb_refresh', { project: 'h', revision: 'old' })
+  assert.equal(e.code, 'stale_revision')
+  assert.equal(e.details.project, 'h')
+  assert.equal(e.details.revision, d.revision)
+  assert.ok(e.message.includes(d.revision))
+  e = await error('bb_inspect', { project: 'nope' })
+  assert.equal(e.code, 'unknown_project')
+  assert.match(e.message, /nope/)
+  assert.equal(e.details.projects.length, 1)
+  assert.equal(e.details.projects[0].project, 'h')
+  assert.equal(e.details.projects[0].path, d.source)
+  const focused = env.Project
+  env.Project = { save_path: '' }
+  e = await error('bb_render', {})
+  assert.equal(e.code, 'unknown_project')
+  assert.match(e.message, /bb_open/)
+  e = await error('bb_inspect', { project: 'h' })
+  assert.equal(e.code, 'inactive_project')
+  assert.match(e.message, /bb_open/)
+  assert.equal(e.details.project, 'h')
+  env.Project = focused
+  env.Project.locked = true
+  e = await error('bb_refresh', { project: 'h' })
+  assert.equal(e.code, 'busy')
+  assert.match(e.message, /locked/)
+  docs.clear()
+  e = await error('bb_render', {})
+  assert.equal(e.code, 'unknown_project')
+  assert.match(e.message, /No managed projects are open/)
+})
+
 test('staging keeps artist edits whatever error ends the refresh', async () => {
   // Edit the staging tab, then switch away before staging finishes.
   let { env, tab, staged, load } = stagingEnv()
@@ -1326,12 +1485,19 @@ test('timeouts and lost connections say whether a retry is safe', async (t) => {
   t.after(() => c.close())
   await c.callTool({ name: 'bb_status', arguments: {} })
   // A silent editor never answers. Pair it like the plugin does.
-  const key = fs.readFileSync(path.join(os.homedir(), '.blocksmith', 'key'), 'utf8')
+  const key = fs.readFileSync(
+    path.join(os.homedir(), '.blocksmith', 'key'),
+    'utf8',
+  )
   const sign = (s) => crypto.createHmac('sha256', key).update(s).digest('hex')
   const editor = new WebSocket('ws://127.0.0.1:' + port)
   const hello = JSON.parse((await once(editor, 'message'))[0])
   editor.send(
-    JSON.stringify({ role: 'editor', version: 1, proof: sign('editor:' + hello.nonce) }),
+    JSON.stringify({
+      role: 'editor',
+      version: 1,
+      proof: sign('editor:' + hello.nonce),
+    }),
   )
   assert.ok(JSON.parse((await once(editor, 'message'))[0]).ready)
   const call = async (name, args = {}) =>
@@ -1380,13 +1546,16 @@ test('a created model that fails to open is reported as created, not busy', asyn
   }
   env.ioAt = async (_folder, op) =>
     op === 'create' ? created : env.fail('busy', 'Active tab changed')
-  await assert.rejects(env.__exports.dispatch('bb_create', { name: 'Jeep' }), (e) => {
-    assert.equal(e.code, 'created_not_opened')
-    assert.match(e.message, /bb_open/)
-    assert.equal(e.details.path, created.path)
-    assert.equal(e.details.cause, 'busy')
-    return true
-  })
+  await assert.rejects(
+    env.__exports.dispatch('bb_create', { name: 'Jeep' }),
+    (e) => {
+      assert.equal(e.code, 'created_not_opened')
+      assert.match(e.message, /bb_open/)
+      assert.equal(e.details.path, created.path)
+      assert.equal(e.details.cause, 'busy')
+      return true
+    },
+  )
 })
 
 test('history problems never block a refresh, and post-stage edits survive cleanup', async () => {

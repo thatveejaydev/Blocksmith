@@ -68,15 +68,66 @@ function parseJson(raw, filePath, reviver) {
     throw e
   }
 }
+// Failures that can clear up once a file finishes being written.
+const transient = [
+  'ENOENT',
+  'EBUSY',
+  'invalid_png',
+  'invalid_json',
+  'incomplete_write',
+]
+const maxProblems = 50
+// Collects independent problems so one read reports them all.
+function collector() {
+  const problems = []
+  let total = 0,
+    retry = false
+  const add = (code, message) => {
+    total++
+    if (transient.includes(code)) retry = true
+    if (code === 'ENOENT') code = 'missing_dependency'
+    if (code === 'EBUSY') code = 'busy'
+    if (problems.length < maxProblems) problems.push({ code, message })
+  }
+  return {
+    add,
+    attempt(fn) {
+      try {
+        fn()
+      } catch (e) {
+        add(e.code || 'invalid_project', e.message)
+      }
+    },
+    finish() {
+      if (!total) return
+      // A busy file must not make permanent problems look retryable.
+      const { code, message } =
+        problems.find((p) => p.code !== 'busy') || problems[0]
+      const more = total - 1
+      throw Object.assign(
+        Error(
+          more
+            ? `${message} (+${more} more problem${more > 1 ? 's' : ''})`
+            : message,
+        ),
+        { code, transient: retry },
+        more ? { details: { total, problems } } : {},
+      )
+    },
+  }
+}
 function clean(model, source, hashes, checked) {
+  const { add, attempt, finish } = collector()
   const format = model.meta?.model_format
   if (!['free', 'bedrock'].includes(format))
-    fail(
+    add(
       'unsupported_format',
       `Unsupported meta.model_format ${JSON.stringify(format)}; expected "free" or "bedrock"`,
     )
   if (!Array.isArray(model.elements))
-    fail('unsupported_format', 'Expected top-level elements array')
+    add('unsupported_format', 'Expected top-level elements array')
+  // The remaining checks only apply to a supported project layout.
+  finish()
   for (const k of [
     'backgrounds',
     'skin_model',
@@ -87,60 +138,77 @@ function clean(model, source, hashes, checked) {
     'export_options',
   ]) {
     if (model[k] && Object.keys(model[k]).length)
-      fail('unsupported_asset', `Unsupported project section: ${k}`)
+      add('unsupported_asset', `Unsupported project section: ${k}`)
   }
   const deps = [source],
     textures = model.textures || []
   let bytes = 0
   for (const t of textures) {
-    const texLabel = t.name || t.uuid || 'unnamed'
-    if (t.layers?.length)
-      fail('unsupported_asset', `Texture "${texLabel}" uses unsupported layers`)
-    const link = t.relative_path || t.path
-    let b
-    if (link) {
-      if (/^[\\/]{2}|^[a-z]+:\/\//i.test(link))
-        fail(
-          'blocked_path',
-          `Texture "${texLabel}" has disallowed path: ${link}`,
+    attempt(() => {
+      const texLabel = t.name || t.uuid || 'unnamed'
+      if (t.layers?.length)
+        add(
+          'unsupported_asset',
+          `Texture "${texLabel}" uses unsupported layers`,
         )
-      const p = checked(path.resolve(path.dirname(source), link))
-      if (!/\.png$/i.test(p))
+      const link = t.relative_path || t.path
+      let b
+      if (link) {
+        if (/^[\\/]{2}|^[a-z]+:\/\//i.test(link))
+          fail(
+            'blocked_path',
+            `Texture "${texLabel}" has disallowed path: ${link}`,
+          )
+        try {
+          const p = checked(path.resolve(path.dirname(source), link))
+          if (!/\.png$/i.test(p))
+            fail(
+              'unsupported_asset',
+              `Texture "${texLabel}" linked file must be .png: ${link}`,
+            )
+          b = read(p, 16777216)
+          deps.push(p)
+          hashes.set(p, hash(b))
+        } catch (e) {
+          if (e.code === 'ENOENT')
+            fail(
+              'ENOENT',
+              `Texture "${texLabel}" linked file not found: ${e.path || link}`,
+            )
+          throw e
+        }
+      } else {
+        if (!/^data:image\/png;base64,[a-z0-9+/]+=*$/i.test(t.source))
+          fail(
+            'missing_dependency',
+            `Texture "${texLabel}" requires a valid base64 PNG source or linked path`,
+          )
+        b = Buffer.from(t.source.split(',')[1], 'base64')
+      }
+      bytes += b.length
+      if (bytes > 48 * 1024 * 1024)
+        fail('unsupported_asset', 'Texture budget exceeded (48 MiB max)')
+      delete t.path
+      delete t.relative_path
+      t.internal = true
+      t.source = png(b, link || texLabel)
+    })
+    // Stop reading files once the budget is spent.
+    if (bytes > 48 * 1024 * 1024) break
+  }
+  for (const a of model.animations || [])
+    attempt(() => {
+      if (
+        a.path ||
+        a.animators?.effects?.keyframes?.some((k) =>
+          k.data_points?.some((p) => p.file),
+        )
+      )
         fail(
           'unsupported_asset',
-          `Texture "${texLabel}" linked file must be .png: ${link}`,
+          `Animation "${a.name || a.uuid || 'unnamed'}" references external media`,
         )
-      b = read(p, 16777216)
-      deps.push(p)
-      hashes.set(p, hash(b))
-    } else {
-      if (!/^data:image\/png;base64,[a-z0-9+/]+=*$/i.test(t.source))
-        fail(
-          'missing_dependency',
-          `Texture "${texLabel}" requires a valid base64 PNG source or linked path`,
-        )
-      b = Buffer.from(t.source.split(',')[1], 'base64')
-    }
-    bytes += b.length
-    if (bytes > 48 * 1024 * 1024)
-      fail('unsupported_asset', 'Texture budget exceeded (48 MiB max)')
-    delete t.path
-    delete t.relative_path
-    t.internal = true
-    t.source = png(b, link || texLabel)
-  }
-  for (const a of model.animations || []) {
-    if (
-      a.path ||
-      a.animators?.effects?.keyframes?.some((k) =>
-        k.data_points?.some((p) => p.file),
-      )
-    )
-      fail(
-        'unsupported_asset',
-        `Animation "${a.name || a.uuid || 'unnamed'}" references external media`,
-      )
-  }
+    })
   const ids = new Map()
   const labeled = [
     ...model.elements.map((e) => ['element', e]),
@@ -148,43 +216,46 @@ function clean(model, source, hashes, checked) {
     ...textures.map((t) => ['texture', t]),
     ...(model.animations || []).map((a) => ['animation', a]),
   ]
-  for (const [kind, e] of labeled) {
-    const desc = `${kind}${e.name ? ` "${e.name}"` : ''}`
-    if (!e.uuid) fail('invalid_project', `Missing uuid on ${desc}`)
-    if (ids.has(e.uuid))
-      fail(
-        'invalid_project',
-        `Duplicate uuid "${e.uuid}" on ${desc} (already used by ${ids.get(e.uuid)})`,
-      )
-    ids.set(e.uuid, desc)
-  }
-  for (const e of model.elements) {
-    const kind = e.type || 'cube'
-    if (!['cube', 'mesh'].includes(kind))
-      fail(
-        'unsupported_asset',
-        `Unsupported element type "${kind}" on "${e.name || e.uuid}"`,
-      )
-    for (const [face, f] of Object.entries(e.faces || {})) {
-      if (f.texture != null && f.texture !== false) {
-        const index =
-          typeof f.texture === 'string' && /^(0|[1-9]\d*)$/.test(f.texture)
-            ? Number(f.texture)
-            : f.texture
-        const valid =
-          Number.isInteger(index) && index >= 0 && index < textures.length
-        if (!valid) {
-          const expected = textures.length
-            ? `expected index 0..${textures.length - 1}`
-            : 'project has no textures'
-          fail(
-            'missing_dependency',
-            `Element "${e.name || e.uuid}" (${e.uuid}) face "${face}" texture=${JSON.stringify(f.texture)} (${expected})`,
-          )
+  for (const [kind, e] of labeled)
+    attempt(() => {
+      const desc = `${kind}${e.name ? ` "${e.name}"` : ''}`
+      if (!e.uuid) fail('invalid_project', `Missing uuid on ${desc}`)
+      if (ids.has(e.uuid))
+        fail(
+          'invalid_project',
+          `Duplicate uuid "${e.uuid}" on ${desc} (already used by ${ids.get(e.uuid)})`,
+        )
+      ids.set(e.uuid, desc)
+    })
+  for (const e of model.elements)
+    attempt(() => {
+      const kind = e.type || 'cube'
+      if (!['cube', 'mesh'].includes(kind))
+        fail(
+          'unsupported_asset',
+          `Unsupported element type "${kind}" on "${e.name || e.uuid}"`,
+        )
+      for (const [face, f] of Object.entries(e.faces || {})) {
+        if (f.texture != null && f.texture !== false) {
+          const index =
+            typeof f.texture === 'string' && /^(0|[1-9]\d*)$/.test(f.texture)
+              ? Number(f.texture)
+              : f.texture
+          const valid =
+            Number.isInteger(index) && index >= 0 && index < textures.length
+          if (!valid) {
+            const expected = textures.length
+              ? `expected index 0..${textures.length - 1}`
+              : 'project has no textures'
+            add(
+              'missing_dependency',
+              `Element "${e.name || e.uuid}" (${e.uuid}) face "${face}" texture=${JSON.stringify(f.texture)} (${expected})`,
+            )
+          }
         }
       }
-    }
-  }
+    })
+  finish()
   return deps
 }
 function candidate(source, checked) {
@@ -234,16 +305,7 @@ async function stable(p, checked) {
       if (candidate(p, checked).digest === a.digest) return a
       last = null
     } catch (e) {
-      if (
-        ![
-          'ENOENT',
-          'EBUSY',
-          'invalid_png',
-          'invalid_json',
-          'incomplete_write',
-        ].includes(e.code)
-      )
-        throw e
+      if (!(e.transient ?? transient.includes(e.code))) throw e
       last = e
       if (i === 2 && e.code === 'ENOENT')
         fail('missing_dependency', e.path || e.message)
@@ -673,10 +735,7 @@ export async function fileRequest({ op, args, allowed, protectedPaths }) {
       return true
     case 'recover': {
       if (!/^[a-f0-9]{64}$/.test(data)) fail('invalid_arguments')
-      const b = read(
-        blobFor(dirFor(checked(p, true)), data),
-        96 * 1024 * 1024,
-      )
+      const b = read(blobFor(dirFor(checked(p, true)), data), 96 * 1024 * 1024)
       if (hash(b) !== data) fail('recovery_required')
       return b.toString()
     }

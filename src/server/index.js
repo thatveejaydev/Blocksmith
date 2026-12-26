@@ -81,8 +81,7 @@ function updateIdentity(model) {
       label(model) ||
       own?.model ||
       label(
-        server.getClientCapabilities()?.experimental?.['blocksmith']
-          ?.model,
+        server.getClientCapabilities()?.experimental?.['blocksmith']?.model,
       ),
     alias: label(process.env.BLOCKSMITH_MODEL_LABEL),
   }
@@ -99,8 +98,14 @@ function lost(safe, code) {
       'Request interrupted. Inspect state before retrying.',
     )
   return code === 'timeout'
-    ? error('timeout', 'Blockbench did not answer in time. This call changes nothing and is safe to retry.')
-    : error('disconnected', 'Connection lost. This call changes nothing and is safe to retry.')
+    ? error(
+        'timeout',
+        'Blockbench did not answer in time. This call changes nothing and is safe to retry.',
+      )
+    : error(
+        'disconnected',
+        'Connection lost. This call changes nothing and is safe to retry.',
+      )
 }
 function failAll(code) {
   for (const p of [...pending.values()])
@@ -184,7 +189,11 @@ function hostConnection(s, req) {
           (e) =>
             send(s, {
               request: m.request,
-              error: { code: e.code || 'io_error', message: e.message },
+              error: {
+                code: e.code || 'io_error',
+                message: e.message,
+                ...(e.details ? { details: e.details } : {}),
+              },
             }),
         )
         return
