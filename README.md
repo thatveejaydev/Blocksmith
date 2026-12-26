@@ -78,7 +78,7 @@ Then try:
 - _"Make the handle thicker."_
 - Lock the parts you like, then ask for changes to the rest.
 - Add a reference image to the board and ask the AI to match its colors.
-- Select a few parts, queue an instruction and paste the copied prompt into the chat.
+- Select a few parts, queue an instruction, then run the `instructions` prompt or paste the copied one into the chat.
 
 Each model gets its own folder:
 
@@ -96,7 +96,7 @@ Models/
 
 ### Select & Instruct
 
-Each queued request records which parts you selected. Blocksmith combines the requests into a prompt for your AI chat. The assistant can mark each request complete or explain why it failed.
+Each queued request records which parts you selected. Apps that support MCP prompts can start the queue with the `instructions` prompt, for example `/mcp__blocksmith__instructions` in Claude Code. In other apps, copy the prompt from the panel into your AI chat. The assistant can mark each request complete or explain why it failed.
 
 ### Geometry locks
 
@@ -106,7 +106,7 @@ Locks apply when Blocksmith loads changes. Textures, UVs and animations remain e
 
 ### Live sync
 
-Auto refresh watches the active project's files and loads changes that pass validation. A lock conflict pauses automatic updates and leaves the live model intact.
+After each change, the assistant sees which parts were added, removed or modified, and can request a render and diagnostics in the same step. Auto refresh watches the active project's files and loads changes that pass validation. A lock conflict pauses automatic updates and leaves the live model intact.
 
 ### References
 
@@ -114,7 +114,7 @@ The reference board holds up to eight images with labels and notes about color, 
 
 ### History and snapshots
 
-Revision history lets you compare available previews and open earlier versions as unsaved copies. Blocksmith keeps up to 20 accepted revisions per model. Older revisions may expire sooner under the shared 512 MiB storage limit.
+Revision history lets you compare available previews and open earlier versions as unsaved copies. Your assistant can list and compare revisions, or restore one as a separate model file. Blocksmith keeps up to 20 accepted revisions per model. Older revisions may expire sooner under the shared 512 MiB storage limit.
 
 Manual snapshots include unsaved edits and are exempt from automatic cleanup.
 
@@ -140,7 +140,7 @@ flowchart LR
     You -- locks, references,<br/>instructions --> Plugin
 ```
 
-The assistant creates or opens a project through Blocksmith, then uses its own file tools to edit the model and textures. Blocksmith validates the files and loads accepted changes into Blockbench. The assistant can then inspect or render the live project to check the result.
+The assistant creates or opens a project through Blocksmith, then edits the model with its own file tools or with `bb_edit`. It needs its own tools to create texture files. Blocksmith validates the files and loads accepted changes into Blockbench. The assistant can then inspect or render the live project to check the result.
 
 See the [technical reference](docs/REFERENCE.md) for the complete MCP tool list and details on sync and recovery.
 
@@ -150,7 +150,7 @@ See the [technical reference](docs/REFERENCE.md) for the complete MCP tool list 
 No. Blocksmith connects the AI you already use to Blockbench. It never calls an AI service itself.
 
 **Which AI models can I use?**
-You can use a cloud-hosted or local model that can call tools through an AI app that supports MCP over stdio. To create or edit models and textures, the app needs its own file-writing tools and permission to write to your local model folder.
+You can use a cloud-hosted or local model that can call tools through an AI app that supports MCP over stdio. Blocksmith can edit model files itself. To create texture files or run scripts, the app needs its own file-writing tools and permission to write to your local model folder.
 
 **Who decides how the model is built?**
 You set the creative direction. Your assistant chooses how to build, texture and animate the model. Blocksmith checks changes, loads them into Blockbench and provides inspection data and renders so the assistant can review its work.
@@ -168,13 +168,13 @@ A rejected refresh leaves the live tab intact, even if the file on disk has chan
 Blocksmith sends model details, reference previews and renders to your connected AI app. Depending on its settings, the app may share these with its provider.
 
 **Can I keep editing in Blockbench while the AI works?**
-Yes. Blocksmith won't overwrite unsaved edits you made by hand. Instead, the panel shows a **Resolve changes** section where you can keep your edits, open the AI's version as a separate copy, or back up your version and load the new one.
+Yes. Blocksmith won't overwrite unsaved edits you made by hand. It tells the assistant which edits its file lacks, and loads the file once it contains them. Saving in Blockbench also writes your edits to the file. Otherwise, the panel shows a **Resolve changes** section where you can keep your edits, open the AI's version as a separate copy, or back up your version and load the new one.
 
 **What model formats are supported?**
 New models can be Generic (free) or Bedrock. Blocksmith opens compatible native `.bbmodel`, and `bb_export` saves portable `.bbmodel` copies. For other formats, export from Blockbench as usual.
 
 **Can I use it with a model I already have?**
-Yes. Ask the AI to open it with Blocksmith. If the model is already open in Blockbench, save it and close the tab first so Blocksmith can manage it.
+Yes. Ask the AI to open it with Blocksmith. If the model is already open in Blockbench, save it first. Blocksmith then reloads that tab and manages it, which clears its undo history.
 
 **Can several AI sessions connect at once?**
 Yes. They share one connection, and the dashboard shows each session so you can name or block it.

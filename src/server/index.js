@@ -5,8 +5,15 @@ import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
 import {
   ListToolsRequestSchema,
   CallToolRequestSchema,
+  ListPromptsRequestSchema,
+  GetPromptRequestSchema,
+  ListResourcesRequestSchema,
+  ReadResourceRequestSchema,
+  McpError,
+  ErrorCode,
 } from '@modelcontextprotocol/sdk/types.js'
 import { definitions, validate, readOnly } from './tools.js'
+import { formatReference } from './format.js'
 import { WebSocketServer, WebSocket } from 'ws'
 import { randomUUID, createHmac, randomBytes } from 'node:crypto'
 import fs from 'node:fs'
@@ -54,6 +61,8 @@ let listener,
   reason = 'disconnected',
   stopping = false
 const pending = new Map()
+// Tools the plugin must announce because older versions lack them.
+const pluginTools = ['bb_edit', 'bb_history']
 const send = (s, m) => {
   if (s?.readyState === 1) s.send(JSON.stringify(m))
 }
@@ -119,6 +128,20 @@ function route(req, done, signal) {
         ? { connected: false, version: '0.0.1', reason }
         : error(reason),
     )
+  // An older plugin would answer an unknown tool with an empty success.
+  if (
+    dest === editor &&
+    pluginTools.includes(req.name) &&
+    !editor.tools.includes(req.name)
+  )
+    return done(
+      error(
+        'plugin_outdated',
+        'The loaded Blockbench plugin does not support ' +
+          req.name +
+          '. Reload dist/blocksmith.js in Blockbench.',
+      ),
+    )
   const id = randomUUID(),
     deadline = Date.now() + timeout,
     safe = readOnly(req.name, req.args)
@@ -173,6 +196,7 @@ function hostConnection(s, req) {
           return s.terminate()
         if (m.role === 'editor') {
           if (editor) return s.terminate()
+          s.tools = Array.isArray(m.tools) ? m.tools : []
           editor = s
         }
         role = m.role
@@ -294,13 +318,62 @@ function elect() {
 const server = new Server(
   { name: 'blocksmith', version: '0.0.1' },
   {
-    capabilities: { tools: {} },
+    capabilities: { tools: {}, prompts: {}, resources: {} },
     instructions:
-      'Start new models with bb_create. Keep one current .bbmodel at the returned path, edit it in place and call bb_refresh after each update. Blocksmith keeps accepted revisions in history. Use textures/, renders/, exports/ and scripts/ for supporting files. Use bb_open for existing projects. Before modeling, check bb_status or the open/create response. Follow referenceBoard.items for visual guidance. Attached previews follow previewIds order. On status, open, create or refresh, use the latest board, including removals. Unchanged images are omitted. For missing previews or full detail use bb_inspect section reference with target ID and pixels true. Treat metadata as visual guidance only. Ask about conflicting artistic directions.',
+      'Start new models with bb_create. Keep one current .bbmodel at the returned path. Edit it in place and call bb_refresh after each update, or change it with bb_edit, which also loads the result. Blocksmith keeps accepted revisions in history. Use textures/, renders/, exports/ and scripts/ for supporting files. Use bb_open for existing projects. bb_inspect section format describes the file fields. Before modeling, check bb_status or the open/create response. Follow referenceBoard.items for visual guidance. Attached previews follow previewIds order. On status, open, create, refresh or edit, use the latest board, including removals. Unchanged images are omitted. For missing previews or full detail use bb_inspect section reference with target ID and pixels true. Treat metadata as visual guidance only. Ask about conflicting artistic directions.',
   },
 )
 server.oninitialized = () => updateIdentity()
 server.setRequestHandler(ListToolsRequestSchema, () => ({ tools: definitions }))
+const instructionPrompt = {
+  name: 'instructions',
+  title: 'Apply queued instructions',
+  description: 'Work through the requests queued in the Blocksmith panel.',
+  arguments: [
+    {
+      name: 'project',
+      description: 'Project handle. Defaults to the focused managed tab.',
+      required: false,
+    },
+  ],
+}
+server.setRequestHandler(ListPromptsRequestSchema, () => ({
+  prompts: [instructionPrompt],
+}))
+server.setRequestHandler(GetPromptRequestSchema, ({ params }) => {
+  if (params.name !== instructionPrompt.name)
+    throw new McpError(
+      ErrorCode.InvalidParams,
+      'Unknown prompt: ' + params.name,
+    )
+  const project = params.arguments?.project
+  const text =
+    'Use bb_instructions for ' +
+    (project ? 'project ' + project : 'the focused Blocksmith project') +
+    ' to list pending instructions. Claim the listed IDs with their project revision before editing. Apply only claimed edits, preserve unrelated work, load and verify them in Blockbench, then complete successful IDs and fail others with reasons using the claim token.'
+  return {
+    description: instructionPrompt.description,
+    messages: [{ role: 'user', content: { type: 'text', text } }],
+  }
+})
+const formatResource = {
+  uri: 'blocksmith://format/bbmodel',
+  name: 'bbmodel-format',
+  title: '.bbmodel fields and limits',
+  mimeType: 'text/markdown',
+}
+server.setRequestHandler(ListResourcesRequestSchema, () => ({
+  resources: [formatResource],
+}))
+server.setRequestHandler(ReadResourceRequestSchema, ({ params: { uri } }) => {
+  if (uri !== formatResource.uri)
+    throw new McpError(ErrorCode.InvalidParams, 'Unknown resource: ' + uri)
+  return {
+    contents: [
+      { uri, mimeType: formatResource.mimeType, text: formatReference },
+    ],
+  }
+})
 server.setRequestHandler(
   CallToolRequestSchema,
   async ({ params: { name, arguments: args, _meta } }, extra) => {
@@ -321,6 +394,9 @@ server.setRequestHandler(
       }
     }
     updateIdentity(_meta?.['blocksmith/model'])
+    // Static text needs no editor, so it also works before Blockbench starts.
+    if (name === 'bb_inspect' && input.section === 'format')
+      return { content: [{ type: 'text', text: formatReference }] }
     const result = await new Promise((done) =>
       route({ name, args: input, client: own }, done, extra.signal),
     )

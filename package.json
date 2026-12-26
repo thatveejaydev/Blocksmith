@@ -8,6 +8,7 @@
     "start": "node src/server/index.js",
     "test": "node --test test/unit.js",
     "test:live": "node test/live.js",
+    "test:workflow": "node test/workflow.js",
     "test:stress": "node test/stress.js"
   },
   "license": "MIT",

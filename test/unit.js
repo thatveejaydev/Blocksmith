@@ -6,6 +6,8 @@ import os from 'node:os'
 import vm from 'node:vm'
 import crypto from 'node:crypto'
 import { fileRequest, configureHistory } from '../src/server/files.js'
+import { applyOperations, serialize } from '../src/server/edit.js'
+import { unsupportedSections } from '../src/server/limits.js'
 import { client } from './client.js'
 import { WebSocket } from 'ws'
 import { once } from 'node:events'
@@ -198,7 +200,9 @@ test('real stdio discovery, offline status, invalid calls and unauthenticated pe
   const { tools } = await c.listTools()
   assert.deepEqual(tools.map((t) => t.name).sort(), [
     'bb_create',
+    'bb_edit',
     'bb_export',
+    'bb_history',
     'bb_inspect',
     'bb_instructions',
     'bb_open',
@@ -227,7 +231,34 @@ test('real stdio discovery, offline status, invalid calls and unauthenticated pe
   }
   const bytes = Buffer.byteLength(JSON.stringify(tools))
   t.diagnostic(bytes + ' bytes')
-  assert.ok(bytes < 12288)
+  // Clients load every schema into context, so growth must be deliberate.
+  assert.ok(bytes < 16384)
+  // The format reference and prompt need no editor.
+  const format = await c.callTool({
+    name: 'bb_inspect',
+    arguments: { section: 'format' },
+  })
+  assert.ok(!format.isError)
+  const { resources } = await c.listResources()
+  const { contents } = await c.readResource({ uri: resources[0].uri })
+  assert.equal(contents[0].text, format.content[0].text)
+  for (const section of unsupportedSections)
+    assert.match(contents[0].text, new RegExp('`' + section + '`'))
+  await assert.rejects(c.readResource({ uri: 'blocksmith://nope' }), /nope/)
+  const { prompts } = await c.listPrompts()
+  assert.deepEqual(
+    prompts.map((p) => p.name),
+    ['instructions'],
+  )
+  const prompt = await c.getPrompt({
+    name: 'instructions',
+    arguments: { project: 'handle-1' },
+  })
+  assert.match(prompt.messages[0].content.text, /project handle-1/)
+  assert.match(
+    (await c.getPrompt({ name: 'instructions' })).messages[0].content.text,
+    /focused Blocksmith project/,
+  )
   const status = await c.callTool({ name: 'bb_status', arguments: {} })
   const statusData = JSON.parse(status.content[0].text)
   assert.equal(statusData.connected, false)
@@ -769,12 +800,14 @@ function makePluginEnv() {
   }
   env.ModelProject.all = [env.Project]
   const src =
+    fs.readFileSync('src/plugin/diff.js', 'utf8') +
+    '\n' +
     fs.readFileSync('src/plugin/editor.js', 'utf8') +
     '\n' +
     fs.readFileSync('src/plugin/render.js', 'utf8') +
     '\n' +
     fs.readFileSync('src/plugin/protection.js', 'utf8') +
-    '\n;globalThis.__exports = { unique, geometryBounds, render, inspect, diagnostics, dispatch, docs, changeProtection, loadProtection, checkProtection, fingerprint };'
+    '\n;globalThis.__exports = { unique, geometryBounds, render, inspect, diagnostics, dispatch, docs, changeProtection, loadProtection, checkProtection, fingerprint, outline, modelDiff, missingEdits, historyDiff, reportDiff, isEmpty, compareEdits, historyRequest };'
   vm.runInNewContext(src, env)
   return env
 }
@@ -1514,6 +1547,12 @@ test('timeouts and lost connections say whether a retry is safe', async (t) => {
       { code: 'timeout', retry: true },
       name,
     )
+  // This editor announced no newer tools, as an older plugin would.
+  for (const [name, args] of [
+    ['bb_edit', { project: 'p', operations: [{ op: 'delete', target: 'x' }] }],
+    ['bb_history', {}],
+  ])
+    assert.equal((await call(name, args)).code, 'plugin_outdated', name)
   for (const [name, args] of [
     ['bb_refresh', { project: 'p' }],
     ['bb_render', { destination: 'C:/x.png' }],
@@ -1598,4 +1637,441 @@ test('history problems never block a refresh, and post-stage edits survive clean
   assert.equal(staged.closed, false)
   assert.equal(staged.save_path, '')
   assert.equal(d.tab, tab)
+})
+
+const v5 = () => ({
+  meta: { format_version: '5.0', model_format: 'free' },
+  elements: [
+    {
+      uuid: 'a',
+      name: 'arm',
+      type: 'cube',
+      from: [0, 0, 0],
+      to: [1, 1, 1],
+      faces: {
+        north: { uv: [0, 0, 1, 1], texture: 0 },
+        south: { uv: [0, 0, 1, 1], texture: 0 },
+      },
+    },
+    { uuid: 'b', name: 'leg', type: 'cube', from: [0, 0, 0], to: [2, 2, 2] },
+  ],
+  groups: [
+    { uuid: 'g', name: 'rig', origin: [0, 0, 0] },
+    { uuid: 'h', name: 'hand', origin: [0, 0, 0] },
+  ],
+  outliner: [{ uuid: 'g', children: ['a', { uuid: 'h', children: [] }] }, 'b'],
+  textures: [{ uuid: 't', name: 'skin', source: 'data:1' }],
+  animations: [{ uuid: 'w', name: 'walk', animators: {} }],
+})
+
+test('edit operations change only what they name', () => {
+  const m = applyOperations(v5(), [
+    { op: 'add', kind: 'group', uuid: 'n', parent: 'rig', index: 0 },
+    { op: 'update', target: 'n', data: { name: 'new', origin: [1, 2, 3] } },
+    { op: 'add', kind: 'cube', uuid: 'c', parent: 'new', data: { name: 'c' } },
+    { op: 'update', target: 'arm', data: { faces: { north: { uv: [2, 2] } } } },
+    { op: 'update', target: 'leg', data: { mirror_uv: true }, remove: ['to'] },
+    { op: 'move', target: 'leg', parent: 'hand' },
+    { op: 'project', data: { resolution: { width: 64, height: 32 } } },
+    { op: 'delete', target: 'walk' },
+  ])
+  assert.deepEqual(m.outliner, [
+    {
+      uuid: 'g',
+      children: [
+        { uuid: 'n', children: ['c'] },
+        'a',
+        { uuid: 'h', children: ['b'] },
+      ],
+    },
+  ])
+  assert.deepEqual(m.groups[2], { uuid: 'n', name: 'new', origin: [1, 2, 3] })
+  assert.deepEqual(m.elements[0].faces, {
+    north: { uv: [2, 2], texture: 0 },
+    south: { uv: [0, 0, 1, 1], texture: 0 },
+  })
+  assert.equal(m.elements[1].to, undefined)
+  assert.equal(m.elements[1].mirror_uv, true)
+  assert.deepEqual(m.elements[2], { uuid: 'c', type: 'cube', name: 'c' })
+  assert.deepEqual(m.animations, [])
+  assert.equal(m.resolution.width, 64)
+  // Deleting a group removes its whole branch and nothing else.
+  const cut = applyOperations(v5(), [{ op: 'delete', target: 'g' }])
+  assert.deepEqual(cut.outliner, ['b'])
+  assert.deepEqual(cut.groups, [])
+  assert.deepEqual(
+    cut.elements.map((e) => e.uuid),
+    ['b'],
+  )
+  // Older files keep the group fields inside the outliner.
+  const old = applyOperations(
+    {
+      meta: { format_version: '4.10', model_format: 'free' },
+      elements: [],
+      outliner: [{ uuid: 'g', name: 'rig', children: [] }],
+    },
+    [
+      {
+        op: 'add',
+        kind: 'group',
+        uuid: 'k',
+        parent: 'rig',
+        data: { name: 'k' },
+      },
+      { op: 'update', target: 'rig', data: { origin: [1, 1, 1] } },
+    ],
+  )
+  assert.equal(old.groups, undefined)
+  assert.deepEqual(old.outliner, [
+    {
+      uuid: 'g',
+      name: 'rig',
+      origin: [1, 1, 1],
+      children: [{ uuid: 'k', name: 'k', children: [] }],
+    },
+  ])
+  const raw = JSON.stringify(v5(), null, '\t')
+  assert.equal(serialize(v5(), raw), raw)
+  assert.equal(serialize({ a: 1 }, '{"a":1}'), '{"a":1}')
+})
+
+test('invalid edit operations name the operation and reason', () => {
+  const proto = JSON.parse('{"__proto__":{"polluted":1}}')
+  for (const [op, reason] of [
+    [{ op: 'update', target: 'nope', data: {} }, /Unknown target: nope/],
+    [{ op: 'update', target: 'a' }, /Supply data or remove/],
+    [
+      { op: 'update', target: 'a', data: { uuid: 'x' } },
+      /"uuid" cannot be set/,
+    ],
+    [{ op: 'update', target: 'a', remove: ['uuid'] }, /cannot be removed/],
+    [{ op: 'update', target: 'a', remove: ['faces.up'] }, /does not exist/],
+    [{ op: 'update', target: 'a', data: proto }, /Disallowed key/],
+    [{ op: 'move', target: 'g', parent: 'h' }, /descendants/],
+    [{ op: 'move', target: 'g', parent: 'g' }, /descendants/],
+    [{ op: 'move', target: 'a', parent: 'b' }, /not a group/],
+    [{ op: 'move', target: 'a' }, /Supply parent/],
+    [{ op: 'move', target: 't', parent: 'root' }, /cannot move/],
+    [{ op: 'move', target: 'a', parent: 'root', index: 9 }, /past the end/],
+    [{ op: 'delete', target: 't' }, /face texture indices/],
+    [{ op: 'delete', target: 'a', data: {} }, /does not apply to delete/],
+    [{ op: 'add', kind: 'cube', uuid: 'a' }, /already in use/],
+    [{ op: 'add', uuid: 'z' }, /Supply kind/],
+    [{ op: 'project', data: { elements: [] } }, /"elements" cannot be set/],
+  ])
+    assert.throws(
+      () =>
+        applyOperations(v5(), [{ op: 'update', target: 'b', data: {} }, op]),
+      (e) => {
+        assert.equal(e.code, 'invalid_edit')
+        assert.match(e.message, /^operations\[1\]: /)
+        assert.match(e.message, reason)
+        assert.equal(e.details.operation, 1)
+        return true
+      },
+      JSON.stringify(op),
+    )
+  assert.equal({}.polluted, undefined)
+  const same = v5()
+  same.elements[1].name = 'arm'
+  assert.throws(
+    () => applyOperations(same, [{ op: 'delete', target: 'arm' }]),
+    /matched 2 items: a \(element\), b \(element\)/,
+  )
+})
+
+test('edits are planned in memory and refuse changed files', async () => {
+  const dir = path.join(tmp, 'edits')
+  fs.mkdirSync(dir)
+  const p = path.join(dir, 'm.bbmodel')
+  const req = (op, ...args) =>
+    fileRequest({ op, args, allowed: [dir], protectedPaths: [p] })
+  const image = Buffer.from(
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=',
+    'base64',
+  )
+  fs.writeFileSync(path.join(dir, 'skin.png'), image)
+  const m = v5()
+  m.textures = [{ uuid: 't', name: 'skin', relative_path: 'skin.png' }]
+  const original = JSON.stringify(m, null, 2)
+  fs.writeFileSync(p, original)
+  const { digest } = await req('stable', p)
+  const ops = [{ op: 'update', target: 'leg', data: { to: [9, 9, 9] } }]
+  const plan = await req('edit', p, ops, digest)
+  assert.equal(fs.readFileSync(p, 'utf8'), original)
+  assert.equal(JSON.parse(plan.data).elements[1].to[0], 9)
+  const commit = { expected: digest, base: plan.base, digest: plan.digest }
+  // Reject a commit whose inputs changed after planning.
+  fs.writeFileSync(p, original + ' ')
+  await assert.rejects(req('commit_edit', p, ops, commit), {
+    code: 'file_changed',
+  })
+  assert.equal(fs.readFileSync(p, 'utf8'), original + ' ')
+  fs.writeFileSync(p, original)
+  await req('commit_edit', p, ops, commit)
+  m.elements[1].to = [9, 9, 9]
+  // The linked texture stays linked and the formatting is kept.
+  assert.equal(fs.readFileSync(p, 'utf8'), JSON.stringify(m, null, 2))
+  assert.equal((await req('stable', p)).digest, plan.digest)
+  await assert.rejects(req('edit', p, ops, digest), { code: 'file_changed' })
+  const invalid = [
+    {
+      op: 'update',
+      target: 'arm',
+      data: { faces: { north: { texture: 5 } } },
+    },
+  ]
+  await assert.rejects(req('edit', p, invalid, plan.digest), {
+    code: 'missing_dependency',
+  })
+  fs.writeFileSync(p + '.blocksmith.json', JSON.stringify({ 'm.bbmodel': 'x' }))
+  await assert.rejects(req('edit', p, ops, plan.digest), {
+    code: 'manifest_present',
+  })
+})
+
+const plainJson = (v) => JSON.parse(JSON.stringify(v))
+test('model differences follow identity instead of spelling', () => {
+  const { outline, modelDiff, missingEdits, historyDiff, reportDiff, isEmpty } =
+    makePluginEnv().__exports
+  const change = (fn) => {
+    const m = v5()
+    fn(m)
+    return outline(m)
+  }
+  const base = outline(v5())
+  let d = plainJson(
+    modelDiff(
+      base,
+      change((m) => {
+        m.elements[0].faces.north.uv = [0, 0, 5, 5]
+        m.elements.push({ uuid: 'c', name: 'new' })
+        m.outliner = [
+          'b',
+          { uuid: 'g', children: ['c', { uuid: 'h', children: [] }, 'a'] },
+        ]
+        m.animations = []
+        m.resolution = { width: 32, height: 32 }
+      }),
+    ),
+  )
+  assert.deepEqual(d, {
+    added: [{ uuid: 'c', name: 'new', kind: 'element' }],
+    removed: [{ uuid: 'w', name: 'walk', kind: 'animation' }],
+    modified: [
+      { uuid: 'a', name: 'arm', kind: 'element', fields: ['faces.north'] },
+      { uuid: 'g', name: 'rig', kind: 'group', fields: ['order'] },
+    ],
+    project: ['resolution', 'order.root'],
+  })
+  // Inserting a texture shifts indices without changing any face.
+  d = modelDiff(
+    base,
+    change((m) => {
+      m.textures.unshift({ uuid: 'u', name: 'first' })
+      for (const f of Object.values(m.elements[0].faces)) f.texture = '1'
+    }),
+  )
+  assert.deepEqual([d.added.length, d.modified.length], [1, 0])
+  // Regenerated UUIDs still pair up through unique paths.
+  const fresh = outline(
+    JSON.parse(
+      JSON.stringify(v5())
+        .replace(/"uuid":"(\w)"/g, '"uuid":"$1$1"')
+        .replace('"a",{', '"aa",{')
+        .replace(',"b"]', ',"bb"]'),
+    ),
+  )
+  d = modelDiff(base, fresh)
+  assert.ok(isEmpty(d), JSON.stringify(d))
+  assert.equal(d.newUuids, 6)
+  // A default written out by one version is not a change.
+  const spelled = change((m) => {
+    m.elements[0].inflate = 0
+  })
+  assert.equal(modelDiff(base, spelled).modified.length, 1)
+  assert.ok(isEmpty(modelDiff(base, spelled, spelled, spelled)))
+  d = historyDiff(base, spelled)
+  assert.deepEqual(plainJson(d.modified[0]), {
+    uuid: 'a',
+    name: 'arm',
+    kind: 'element',
+    fields: [],
+    unspecified: ['inflate'],
+  })
+  // Artist edits count as kept only when the other version has all of them.
+  const artist = (m) => {
+    m.elements[0].to = [4, 4, 4]
+    m.elements[1].name = 'boot'
+    m.outliner.reverse()
+  }
+  const live = change(artist)
+  const edits = modelDiff(base, live)
+  const kept = change((m) => {
+    artist(m)
+    m.elements[0].from = [-1, 0, 0]
+  })
+  assert.ok(isEmpty(missingEdits(edits, live, kept)))
+  const lost = missingEdits(
+    edits,
+    live,
+    change((m) => {
+      m.elements[0].to = [4, 4, 4]
+    }),
+  )
+  assert.deepEqual(plainJson([lost.modified, lost.project]), [
+    [{ uuid: 'b', name: 'boot', kind: 'element', fields: ['name'] }],
+    ['order.root'],
+  ])
+  const many = { added: Array(60).fill({}), removed: [], modified: [] }
+  assert.equal(reportDiff(many).added.length, 50)
+  assert.equal(reportDiff(many).totals.added, 60)
+})
+
+test('refresh checks run after loading and never fail the refresh', async () => {
+  const { env, d, load } = stagingEnv()
+  const { dispatch, outline } = env.__exports
+  d.base = d.disk = outline({ elements: [], textures: [] })
+  load()
+  const r = await dispatch('bb_refresh', {
+    diagnostics: true,
+    render: { target: 'missing' },
+  })
+  assert.equal(r.status, 'applied')
+  assert.deepEqual(plainJson(r.diagnostics.issues), [])
+  assert.equal(r.renderIssue.code, 'unknown_target')
+  assert.deepEqual(plainJson(r.changes.modified), [])
+  const again = await dispatch('bb_refresh', { render: { width: 64 } })
+  assert.equal(again.status, 'unchanged')
+  assert.equal(again.render.frames.length, 1)
+  assert.equal(again.images.length, 1)
+})
+
+test('conflicts name missing edits, and preserved or saved edits load', async () => {
+  const cube = (to) => ({ uuid: 'a', name: 'arm', type: 'cube', to })
+  const doc = (...elements) => ({
+    meta: { model_format: 'free' },
+    elements,
+    textures: [],
+    animations: [],
+  })
+  const setup = (live, disk) => {
+    const s = stagingEnv()
+    const { env, d, load } = s
+    env.actor = () => 'test'
+    env.saveHistory = async (_source, _data, category) => env.ops.push(category)
+    d.base = d.disk = env.__exports.outline(doc(cube([1, 1, 1])))
+    env.Project.elements = env.Project.textures = env.Project.animations = []
+    // Each tab compiles its own content.
+    const tab = env.Project
+    let staged
+    env.Codecs.project.compile = () =>
+      env.Project === tab ? doc(cube(live)) : staged
+    env.stable = async (source) => ({
+      source,
+      digest: 'new',
+      deps: [source],
+      data: JSON.stringify(disk),
+    })
+    load()
+    const open = env.Codecs.project.load
+    env.Codecs.project.load = (m) => {
+      open(m)
+      env.Outliner.elements = m.elements.map((e) => ({ ...e }))
+      staged = m
+    }
+    return s
+  }
+  let { env, d, tab } = setup([2, 2, 2], doc(cube([3, 3, 3])))
+  let r = await env.__exports.dispatch('bb_refresh', {})
+  assert.equal(r.status, 'conflict')
+  assert.deepEqual(plainJson(r.editorChanges.modified[0].fields), ['to'])
+  assert.deepEqual(plainJson(r.fileChanges.modified[0].fields), ['to'])
+  assert.equal(d.paused, true)
+  assert.deepEqual(env.ops, ['incoming'])
+  // A direct edit never writes over them either.
+  await assert.rejects(
+    env.__exports.dispatch('bb_edit', {
+      operations: [{ op: 'delete', target: 'a' }],
+    }),
+    (e) => {
+      assert.equal(e.code, 'conflict')
+      assert.equal(e.details.editorChanges.modified[0].uuid, 'a')
+      return true
+    },
+  )
+  assert.ok(!env.ops.includes('edit'))
+  // The file already equals the tab: keep the tab and its undo history.
+  ;({ env, d, tab } = setup([2, 2, 2], doc(cube([2, 2, 2]))))
+  r = await env.__exports.dispatch('bb_refresh', {})
+  assert.equal(r.status, 'applied')
+  assert.equal(d.tab, tab)
+  assert.equal(d.digest, 'new')
+  assert.equal(r.dirty, false)
+  assert.deepEqual(env.ops, ['prepare', 'accept'])
+  // The file keeps the edit and adds more: it loads, reporting only the rest.
+  const extra = { uuid: 'b', name: 'leg', type: 'cube' }
+  ;({ env, d, tab } = setup([2, 2, 2], doc(cube([2, 2, 2]), extra)))
+  r = await env.__exports.dispatch('bb_refresh', {})
+  assert.equal(r.status, 'applied')
+  assert.notEqual(d.tab, tab)
+  assert.deepEqual(plainJson(r.changes.added.map((x) => x.uuid)), ['b'])
+  assert.deepEqual(plainJson(r.changes.modified), [])
+})
+
+test('history lists without previews, compares and validates revisions', async () => {
+  const { env, d } = stagingEnv()
+  const { historyRequest, outline } = env.__exports
+  const model = (to) =>
+    JSON.stringify({ elements: [{ uuid: 'a', name: 'arm', to }] })
+  const entry = (c, preview) => ({
+    digest: c.repeat(64),
+    category: 'accepted',
+    preview,
+  })
+  const rows = [entry('c', 'iVBORc'), entry('b'), entry('a', 'iVBORa')]
+  const blobs = { a: model([1]), b: model([2]), c: model([3]) }
+  env.io = async (op, source, digest) =>
+    op === 'history' ? rows : blobs[digest[0]]
+  d.digest = rows[0].digest
+  d.disk = outline(JSON.parse(blobs.c))
+  const list = await historyRequest(d, { limit: 2 })
+  assert.equal(list.total, 3)
+  assert.equal(list.revisions.length, 2)
+  assert.equal(list.revisions[0].id, list.loaded)
+  assert.equal(list.revisions[0].preview, true)
+  assert.ok(!JSON.stringify(list).includes('iVBOR'))
+  const r = await historyRequest(d, {
+    action: 'compare',
+    from: 'aaaaaaaa',
+    pixels: true,
+  })
+  assert.deepEqual(plainJson(r.changes.modified[0].fields), ['to'])
+  assert.deepEqual(plainJson(r.images), ['iVBORa', 'iVBORc'])
+  assert.deepEqual(plainJson(r.previews), ['a'.repeat(12), 'c'.repeat(12)])
+  await assert.rejects(
+    historyRequest(d, { action: 'compare', from: 'deadbeef' }),
+    { code: 'unknown_revision' },
+  )
+  await assert.rejects(
+    historyRequest(d, { action: 'restore', from: 'aaaaaaaa' }),
+    { code: 'invalid_arguments' },
+  )
+})
+
+test('selecting a group does not count as an edit', () => {
+  const env = makePluginEnv()
+  const { fingerprint } = env.__exports
+  const compile = (group) => () => ({
+    meta: { model_format: 'free' },
+    elements: [],
+    textures: [],
+    groups: [{ uuid: 'g', name: 'rig', ...group }],
+  })
+  env.Codecs.project.compile = compile({ primary_selected: false })
+  const idle = fingerprint()
+  env.Codecs.project.compile = compile({ primary_selected: true })
+  assert.equal(fingerprint(), idle)
+  env.Codecs.project.compile = compile({ name: 'new' })
+  assert.notEqual(fingerprint(), idle)
 })

@@ -2,6 +2,16 @@ import fs from 'node:fs'
 import path from 'node:path'
 import nodeCrypto from 'node:crypto'
 import os from 'node:os'
+import { applyOperations, serialize } from './edit.js'
+import {
+  formats,
+  elementTypes,
+  unsupportedSections,
+  maxModelBytes,
+  maxTextureBytes,
+  maxTextureTotal,
+  maxTexturePixels,
+} from './limits.js'
 const home = path.join(os.homedir(), '.blocksmith')
 const keyOf = (p) => (path.sep === '\\' ? p.toLowerCase() : p)
 const hash = (data) =>
@@ -40,7 +50,7 @@ function checkPath(folder, p, output = false) {
   test(local(real))
   return real
 }
-function read(p, max = 32 * 1024 * 1024) {
+function read(p, max = maxModelBytes) {
   const st = fs.statSync(p)
   if (!st.isFile() || st.size > max)
     fail('unsupported_asset', 'File too large or invalid: ' + p)
@@ -52,7 +62,7 @@ function png(b, name = '') {
     fail('invalid_png', prefix + 'bad PNG header')
   const w = b.readUInt32BE(16),
     h = b.readUInt32BE(20)
-  if (!w || !h || w * h > 16777216)
+  if (!w || !h || w * h > maxTexturePixels)
     fail('invalid_png', `${prefix}dimensions ${w}x${h} out of bounds`)
   return 'data:image/png;base64,' + b.toString('base64')
 }
@@ -119,7 +129,7 @@ function collector() {
 function clean(model, source, hashes, checked) {
   const { add, attempt, finish } = collector()
   const format = model.meta?.model_format
-  if (!['free', 'bedrock'].includes(format))
+  if (!formats.includes(format))
     add(
       'unsupported_format',
       `Unsupported meta.model_format ${JSON.stringify(format)}; expected "free" or "bedrock"`,
@@ -128,15 +138,7 @@ function clean(model, source, hashes, checked) {
     add('unsupported_format', 'Expected top-level elements array')
   // The remaining checks only apply to a supported project layout.
   finish()
-  for (const k of [
-    'backgrounds',
-    'skin_model',
-    'history',
-    'editor_state',
-    'animation_controllers',
-    'reference_images',
-    'export_options',
-  ]) {
+  for (const k of unsupportedSections) {
     if (model[k] && Object.keys(model[k]).length)
       add('unsupported_asset', `Unsupported project section: ${k}`)
   }
@@ -166,7 +168,7 @@ function clean(model, source, hashes, checked) {
               'unsupported_asset',
               `Texture "${texLabel}" linked file must be .png: ${link}`,
             )
-          b = read(p, 16777216)
+          b = read(p, maxTextureBytes)
           deps.push(p)
           hashes.set(p, hash(b))
         } catch (e) {
@@ -186,7 +188,7 @@ function clean(model, source, hashes, checked) {
         b = Buffer.from(t.source.split(',')[1], 'base64')
       }
       bytes += b.length
-      if (bytes > 48 * 1024 * 1024)
+      if (bytes > maxTextureTotal)
         fail('unsupported_asset', 'Texture budget exceeded (48 MiB max)')
       delete t.path
       delete t.relative_path
@@ -194,7 +196,7 @@ function clean(model, source, hashes, checked) {
       t.source = png(b, link || texLabel)
     })
     // Stop reading files once the budget is spent.
-    if (bytes > 48 * 1024 * 1024) break
+    if (bytes > maxTextureTotal) break
   }
   for (const a of model.animations || [])
     attempt(() => {
@@ -230,7 +232,7 @@ function clean(model, source, hashes, checked) {
   for (const e of model.elements)
     attempt(() => {
       const kind = e.type || 'cube'
-      if (!['cube', 'mesh'].includes(kind))
+      if (!elementTypes.includes(kind))
         fail(
           'unsupported_asset',
           `Unsupported element type "${kind}" on "${e.name || e.uuid}"`,
@@ -258,12 +260,18 @@ function clean(model, source, hashes, checked) {
   finish()
   return deps
 }
-function candidate(source, checked) {
+function modelPath(source, checked) {
   const p = checked(source)
   if (!/\.bbmodel$/i.test(p))
     fail('unsupported_format', `Expected .bbmodel file: ${path.basename(p)}`)
-  const raw = read(p),
-    hashes = new Map([[p, hash(raw)]])
+  return p
+}
+function candidate(source, checked) {
+  const p = modelPath(source, checked)
+  return inspectModel(p, read(p), checked)
+}
+function inspectModel(p, raw, checked) {
+  const hashes = new Map([[p, hash(raw)]])
   const model = parseJson(raw, p, (k, v) => {
     if (['__proto__', 'constructor', 'prototype'].includes(k))
       fail('invalid_project', `Disallowed key "${k}" in ${path.basename(p)}`)
@@ -295,6 +303,30 @@ function candidate(source, checked) {
     deps.push(manifest)
   }
   return { source: p, deps, data, digest: hash(data) }
+}
+// Builds the edited file in memory. The same inputs always give the same text,
+// so the commit can recompute it instead of trusting a payload.
+function planEdit(source, checked, operations, expected) {
+  const p = modelPath(source, checked)
+  if (fs.existsSync(p + '.blocksmith.json'))
+    fail(
+      'manifest_present',
+      `${path.basename(p)} has a manifest that an edit would invalidate. Write the files and manifest directly, then refresh.`,
+    )
+  const raw = read(p)
+  if (inspectModel(p, raw, checked).digest !== expected)
+    fail(
+      'file_changed',
+      'The file on disk differs from the loaded revision. Refresh before editing.',
+    )
+  const text = serialize(
+    applyOperations(parseJson(raw, p), operations),
+    raw.toString('utf8'),
+  )
+  const next = Buffer.from(text)
+  if (next.length > maxModelBytes)
+    fail('unsupported_asset', 'Edited model exceeds the file size limit')
+  return { ...inspectModel(p, next, checked), base: hash(raw), next }
 }
 async function stable(p, checked) {
   let last
@@ -626,7 +658,7 @@ function createModel(folder, name, format = 'free') {
     name.trim() !== name ||
     /[<>:"/\\|?*\x00-\x1f]|\.$|\.bbmodel$/i.test(name) ||
     /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(name) ||
-    !['free', 'bedrock'].includes(format)
+    !formats.includes(format)
   )
     fail('invalid_arguments', 'Use a plain model name without a file extension')
   const workspace = checkPath(folder, path.join(folder, name), true)
@@ -707,6 +739,21 @@ export async function fileRequest({ op, args, allowed, protectedPaths }) {
       return checked(p)
     case 'stable':
       return stable(p, checked)
+    case 'edit': {
+      const { next, ...plan } = planEdit(p, checked, data, category)
+      return plan
+    }
+    case 'commit_edit': {
+      const { expected, base, digest } = category
+      const plan = planEdit(p, checked, data, expected)
+      if (plan.base !== base || plan.digest !== digest)
+        fail(
+          'file_changed',
+          'The project files changed during the edit. Refresh before editing.',
+        )
+      atomic(plan.source, plan.next, true)
+      return true
+    }
     case 'prepare': {
       // Store the blob before the editor commits. No index entry exists yet.
       const c = candidate(p, checked)

@@ -1,4 +1,5 @@
 import { z } from 'zod'
+import { formats, elementTypes } from './limits.js'
 const str = z.string().min(1).max(4096),
   flag = z.boolean().optional()
 const project = str
@@ -28,6 +29,28 @@ const view = z.enum([
   'bottom',
 ])
 const size = z.int().min(32).max(2048).optional()
+// Optional checks that run after a refresh or edit loads.
+const review = {
+  diagnostics: flag.describe('Include the diagnostics section of bb_inspect.'),
+  render: z
+    .strictObject({
+      views: z.array(view).min(1).max(12).optional(),
+      width: size,
+      height: size,
+      target: str.optional(),
+      animation: str.optional(),
+      times: z.array(z.number().nonnegative()).min(1).max(24).optional(),
+      background: z
+        .string()
+        .regex(/^#[a-fA-F0-9]{6}$/)
+        .optional(),
+    })
+    .optional()
+    .describe(
+      'Attach a render, with these bb_render options. Its image follows any reference previews.',
+    ),
+}
+const revisionId = z.string().regex(/^[a-f0-9]{8,64}$/)
 // Tools whose every call leaves the editor and disk unchanged.
 const alwaysReadOnly = ['bb_status', 'bb_inspect']
 export const tools = {
@@ -44,14 +67,14 @@ export const tools = {
         .max(100)
         .describe('Folder and file name, without path or extension.'),
       format: z
-        .enum(['free', 'bedrock'])
+        .enum(formats)
         .optional()
         .describe('Blockbench format. Default free.'),
       watch,
     },
   ],
   bb_open: [
-    'Open or refresh an existing absolute .bbmodel path, or focus a handle. Includes reference guidance and new or changed previews. Use bb_create for new models.',
+    'Open or refresh an existing absolute .bbmodel path, or focus a handle. A saved tab already open in Blockbench is taken over. Includes reference guidance and new or changed previews. Use bb_create for new models.',
     {
       path: str
         .optional()
@@ -67,11 +90,69 @@ export const tools = {
     },
   ],
   bb_refresh: [
-    'Check registered source and PNGs for changes. Includes reference guidance and new or changed previews.',
-    { project: handle, revision, watch },
+    'Check registered source and PNGs for changes and report what changed. A conflict lists Blockbench edits the file lacks. Nothing loads until the file contains them or the user resolves it. Includes reference guidance and new or changed previews.',
+    { project: handle, revision, watch, ...review },
+  ],
+  bb_edit: [
+    'Apply operations to the .bbmodel file in order and load the result. All succeed or none are written. An alternative to editing the file directly. Fields are native .bbmodel fields; see bb_inspect section format.',
+    {
+      project: handle,
+      revision,
+      operations: z
+        .array(
+          z.strictObject({
+            op: z
+              .enum(['add', 'update', 'move', 'delete', 'project'])
+              .describe(
+                'delete includes group contents. project changes top-level fields such as resolution.',
+              ),
+            kind: z
+              .enum([...elementTypes, 'group', 'texture', 'animation'])
+              .optional()
+              .describe('For add.'),
+            uuid: z
+              .uuid()
+              .optional()
+              .describe('For add. Generated and returned if omitted.'),
+            target: str
+              .optional()
+              .describe(
+                'UUID or unique name, for update, move and delete. Textures cannot be deleted.',
+              ),
+            parent: str
+              .optional()
+              .describe(
+                'Group UUID, unique name or root, for add and move. Moving keeps coordinates unchanged.',
+              ),
+            index: z
+              .int()
+              .min(0)
+              .optional()
+              .describe('Position among the siblings. Default last.'),
+            data: z
+              .record(z.string(), z.unknown())
+              .optional()
+              .describe(
+                'Fields to set. Objects merge; arrays and null replace.',
+              ),
+            remove: z
+              .array(str)
+              .min(1)
+              .max(100)
+              .optional()
+              .describe(
+                'Dotted field paths to delete, for update and project.',
+              ),
+          }),
+        )
+        .min(1)
+        .max(500)
+        .describe('Later operations see the results of earlier ones.'),
+      ...review,
+    },
   ],
   bb_inspect: [
-    'Read project data or diagnostics. Section reference lists image IDs, labels, purposes and notes. Request pixels by target ID for one reference or texture.',
+    'Read project data or diagnostics. Section reference lists image IDs, labels, purposes and notes. Section format describes .bbmodel fields and limits, and works without Blockbench. Request pixels by target ID for one reference or texture.',
     {
       project,
       revision,
@@ -86,6 +167,7 @@ export const tools = {
           'animations',
           'reference',
           'diagnostics',
+          'format',
         ])
         .optional()
         .describe('Default summary.'),
@@ -113,6 +195,35 @@ export const tools = {
       pixels: flag.describe(
         'Attach the PNG for section textures (target required) or reference.',
       ),
+    },
+  ],
+  bb_history: [
+    'List or compare recorded revisions of the focused project, or restore one as a new model file.',
+    {
+      project,
+      revision,
+      action: z
+        .enum(['list', 'compare', 'restore'])
+        .optional()
+        .describe('Default list, newest first.'),
+      from: revisionId
+        .optional()
+        .describe('Revision ID from list. Required for compare and restore.'),
+      to: revisionId
+        .optional()
+        .describe('For compare. Default is the loaded file revision.'),
+      pixels: flag.describe('For compare. Attach stored previews.'),
+      limit: z
+        .int()
+        .min(1)
+        .max(200)
+        .optional()
+        .describe('For list. Default 50.'),
+      destination: str
+        .optional()
+        .describe(
+          'For restore. New absolute .bbmodel path in the workspace, in an existing folder. It opens as a separate project.',
+        ),
     },
   ],
   bb_instructions: [
@@ -234,6 +345,7 @@ export function readOnly(name, args = {}) {
   if (alwaysReadOnly.includes(name)) return true
   if (name === 'bb_render') return !args.destination
   if (name === 'bb_export') return !!args.dryRun
+  if (name === 'bb_history') return args.action !== 'restore'
   if (name === 'bb_instructions') return (args.action || 'list') === 'list'
   return false
 }

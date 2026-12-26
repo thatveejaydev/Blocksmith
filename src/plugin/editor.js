@@ -129,23 +129,14 @@ function compiled() {
 }
 function fingerprint() {
   const model = JSON.parse(compiled())
-  // Entering Animate creates empty bone tracks for every unkeyed group.
   for (const clip of model.animations || [])
-    for (const [key, track] of Object.entries(clip.animators || {})) {
-      if (
-        track.type === 'bone' &&
-        !track.keyframes?.length &&
-        !track.rotation_global &&
-        !track.quaternion_interpolation
-      )
-        delete clip.animators[key]
-    }
+    for (const [key, track] of Object.entries(clip.animators || {}))
+      if (emptyTrack(track)) delete clip.animators[key]
   return hash(
-    JSON.stringify(model, (k, v) =>
-      ['selected', 'isOpen', 'open'].includes(k) ? undefined : v,
-    ),
+    JSON.stringify(model, (k, v) => (uiFields.has(k) ? undefined : v)),
   )
 }
+const liveOutline = () => outline(JSON.parse(compiled()))
 function audit(d) {
   if (!d || d.tab !== Project)
     throw Object.assign(
@@ -342,7 +333,88 @@ async function stage(data, source, copy = false, assertReady = () => {}) {
     throw e
   }
 }
-async function sync(d, a, source = d?.source, backup = false, created = null) {
+const conflictDetail =
+  'The file lacks these Blockbench edits. It loads once it contains them or the user resolves the conflict in the Blocksmith panel. Saving in Blockbench writes them to the file.'
+// Compares unsaved Blockbench work with a file that is about to replace it.
+function compareEdits(d, next) {
+  if (!d.base || !d.disk) return null
+  const live = liveOutline()
+  const edits = modelDiff(d.base, live)
+  const missing = missingEdits(edits, live, next)
+  return {
+    live,
+    edits,
+    missing,
+    // A difference the outline cannot name must never count as preserved.
+    contained: isEmpty(missing) && (!isEmpty(edits) || d.live === d.baseline),
+    report: () => ({
+      detail: conflictDetail,
+      editorChanges: reportDiff(missing),
+      fileChanges: reportDiff(modelDiff(d.disk, next, d.base)),
+    }),
+  }
+}
+// The file already matches the tab, normally because the user saved it. Track
+// the file as loaded and keep the tab with its undo history.
+async function acceptSaved(d, c, source, next, compared, automatic) {
+  const previous = d.revision
+  Object.assign(d, {
+    deps: c.deps,
+    digest: c.digest,
+    baseline: d.live,
+    base: compared.live,
+    disk: next,
+    dirty: false,
+    paused: false,
+    issue: null,
+    last: new Date().toISOString(),
+    counts: countsOf(d.tab),
+  })
+  d.tab.saved = true
+  for (const t of Texture.all) if (t.internal) t.saved = true
+  let historyIssue
+  try {
+    await io('prepare', source, c.digest)
+    await io(
+      'accept',
+      source,
+      c.digest,
+      snapshotInfo(automatic ? 'Auto refresh' : undefined),
+    )
+  } catch (e) {
+    historyIssue = 'Accepted, but history was not recorded. ' + e.message
+  }
+  return {
+    ...summary(d),
+    previous,
+    status: 'applied',
+    changes: reportDiff(compared.edits),
+    ...(historyIssue ? { historyIssue } : {}),
+  }
+}
+const countsOf = (tab) => ({
+  elements: tab.elements.length,
+  textures: tab.textures.length,
+  animations: tab.animations.length,
+})
+// Embedded textures load as unsaved, so only linked ones say anything here.
+function cleanTab(tab) {
+  return (
+    tab.saved &&
+    tab.textures.every((t) => t.saved || t.internal) &&
+    !undoOf(tab)?.current_save &&
+    !tab.locked &&
+    !tab.EditSession
+  )
+}
+async function sync(
+  d,
+  a,
+  source = d?.source,
+  backup = false,
+  created = null,
+  { edit, adopt } = {},
+) {
   const automatic = a.automatic
   const ensureRunning = () => {
     checkpoint()
@@ -351,13 +423,18 @@ async function sync(d, a, source = d?.source, backup = false, created = null) {
   ensureRunning()
   if (d) guard(d, a)
   const active = Project,
-    previous = d?.revision
-  const c = created
-    ? await ioAt(created.workspace, 'stable', source)
-    : await stable(source)
+    previous = d?.revision,
+    adoptIndex = adopt && undoOf(adopt)?.index
+  const c = edit
+    ? edit.plan
+    : created
+      ? await ioAt(created.workspace, 'stable', source)
+      : await stable(source)
   checkpoint()
   if (Project !== active) fail('busy', 'Active tab changed')
-  let state
+  let state = adopt && capture(),
+    compared,
+    next
   if (d) {
     guard(d, a)
     if (a.watch !== undefined) {
@@ -369,13 +446,22 @@ async function sync(d, a, source = d?.source, backup = false, created = null) {
       d.issue = null
       return { ...summary(d), status: 'unchanged' }
     }
+    next = outline(JSON.parse(c.data))
     if (d.dirty && !backup) {
-      d.issue = 'conflict'
-      d.paused = true
-      await saveHistory(source, c.data, 'incoming', {
-        client: actor(context?.client),
-      })
-      return { ...summary(d), status: 'conflict' }
+      if (!Undo.current_save) compared = compareEdits(d, next)
+      if (!compared?.contained) {
+        if (edit) fail('conflict', 'Nothing was written. ' + conflictDetail)
+        d.issue = 'conflict'
+        d.paused = true
+        const report = compared?.report()
+        await saveHistory(source, c.data, 'incoming', {
+          client: actor(context?.client),
+        })
+        return { ...summary(d), status: 'conflict', ...report }
+      }
+      const rest = modelDiff(compared.live, next)
+      if (!edit && isEmpty(rest) && !rest.newUuids && !busyReason())
+        return acceptSaved(d, c, source, next, compared, automatic)
     }
     const blocker = busyReason()
     if (blocker) fail('busy', blocker)
@@ -383,12 +469,19 @@ async function sync(d, a, source = d?.source, backup = false, created = null) {
     if (backup)
       await saveHistory(source, compiled(), 'manual', snapshotInfo('Artist'))
   }
+  next ||= outline(JSON.parse(c.data))
+  // The file holds every unsaved edit, or the user chose to replace them.
+  const replaceDirty = backup || !!compared
   let protection = loadProtection(c.source)
+  const checkAdopted = () => {
+    if (!cleanTab(adopt) || editedSince(adopt, adoptIndex))
+      fail('dirty_project', 'The open tab changed. Save it and open it again.')
+  }
   const tab = await stage(c.data, c.source, false, () => {
     ensureRunning()
     if (d) {
       guard(d, { revision: previous })
-      if ((d.dirty && !backup) || Undo.current_save) fail('dirty_project')
+      if ((d.dirty && !replaceDirty) || Undo.current_save) fail('dirty_project')
       state = capture()
       protection = protectionSnapshot(protection)
       if (protection.length)
@@ -397,13 +490,42 @@ async function sync(d, a, source = d?.source, backup = false, created = null) {
           JSON.stringify(protection),
         )
     }
+    if (adopt) {
+      checkAdopted()
+      state = capture()
+    }
   })
   let committed = false,
+    written = false,
     historyIssue
+  const live = {}
+  const checkStaged = () => {
+    ensureRunning()
+    if (Project !== tab) fail('busy', 'Active tab changed')
+    if (Undo.current_save || !tab.saved || fingerprint() !== live.digest)
+      fail('staging_edited')
+    checkpoint()
+  }
   try {
     checkProtection(protection)
     const lost = state ? restore(state) : []
-    const live = fingerprint()
+    live.digest = fingerprint()
+    const base = liveOutline()
+    if (compared && !isEmpty(missingEdits(compared.edits, compared.live, base)))
+      fail('conflict', 'The loaded file would lose unsaved Blockbench edits')
+    const changes =
+      d?.disk &&
+      reportDiff(modelDiff(d.disk, next, compared?.live || d.base, base))
+    if (edit) {
+      // Everything Blockbench can reject has been checked. Write only now.
+      checkStaged()
+      await fileOp('commit_edit', source, edit.operations, {
+        expected: d.digest,
+        base: c.base,
+        digest: c.digest,
+      })
+      written = true
+    }
     // Store the snapshot now. It is recorded as accepted only after commit.
     try {
       await io('prepare', source, c.digest)
@@ -414,26 +536,25 @@ async function sync(d, a, source = d?.source, backup = false, created = null) {
         historyIssue = 'Applied, but history was not recorded. ' + e.message
       else if (e.code !== 'invalid_operation') throw e
     }
-    ensureRunning()
-    if (Project !== tab) fail('busy', 'Active tab changed')
-    if (Undo.current_save || !tab.saved || fingerprint() !== live)
-      fail('staging_edited')
-    checkpoint()
+    checkStaged()
     if (d) {
       if (!d.tab.select())
         fail('busy', 'Blockbench could not focus the current project tab')
       guard(d, { revision: previous })
-      if ((d.dirty && !backup) || Undo.current_save) fail('dirty_project')
+      if ((d.dirty && !replaceDirty) || Undo.current_save) fail('dirty_project')
       if (!tab.select())
         fail('busy', 'Blockbench could not focus the updated project tab')
     }
-    if (d) {
-      const index = ModelProject.all.indexOf(d.tab)
-      if (!(await d.tab.close(true)))
+    if (adopt) checkAdopted()
+    const replaced = d?.tab || adopt
+    if (replaced) {
+      const index = ModelProject.all.indexOf(replaced)
+      if (!(await replaced.close(true)))
         fail('busy', 'Blockbench could not close the previous project tab')
       ModelProject.all.splice(ModelProject.all.indexOf(tab), 1)
       ModelProject.all.splice(index, 0, tab)
-    } else d = { handle: id(), watch: a.watch || false }
+    }
+    if (!d) d = { handle: id(), watch: a.watch || false }
     committed = true
     Object.assign(d, {
       protection,
@@ -441,18 +562,16 @@ async function sync(d, a, source = d?.source, backup = false, created = null) {
       source: c.source,
       deps: c.deps,
       digest: c.digest,
-      baseline: live,
-      live,
+      baseline: live.digest,
+      live: live.digest,
+      base,
+      disk: next,
       dirty: false,
       paused: false,
       issue: null,
       last: new Date().toISOString(),
       revision: id(),
-      counts: {
-        elements: tab.elements.length,
-        textures: tab.textures.length,
-        animations: tab.animations.length,
-      },
+      counts: countsOf(tab),
     })
     docs.set(d.handle, d)
     if (!active) pendingFolder = null
@@ -482,14 +601,31 @@ async function sync(d, a, source = d?.source, backup = false, created = null) {
       ...summary(d),
       previous,
       status: previous ? 'applied' : 'opened',
+      ...(adopt ? { adopted: true } : {}),
+      ...(changes ? { changes } : {}),
       lost,
       ...(historyIssue ? { historyIssue } : {}),
     }
   } catch (e) {
-    if (d && e.code === 'protected_elements') {
+    // A rejected edit never reached the file, so watching can continue.
+    if (d && !edit && e.code === 'protected_elements') {
       d.paused = true
       d.issue = e.message
     }
+    if (written && !committed)
+      throw Object.assign(
+        Error(
+          'The edit was written to ' +
+            source +
+            ' but not loaded. ' +
+            e.message +
+            ' Load it with bb_refresh instead of repeating the edit.',
+        ),
+        {
+          code: 'edit_not_loaded',
+          details: { path: source, cause: e.code || 'editor_error' },
+        },
+      )
     throw e
   } finally {
     if (!committed) {
@@ -501,6 +637,157 @@ async function sync(d, a, source = d?.source, backup = false, created = null) {
       if (focused === tab && active && ModelProject.all.includes(active))
         active.select()
     }
+  }
+}
+// An older host stays alive until its last client exits.
+async function fileOp(op, ...args) {
+  try {
+    return await io(op, ...args)
+  } catch (e) {
+    if (e.code === 'invalid_operation')
+      fail(
+        'server_outdated',
+        'Restart every MCP client so the current Blocksmith server runs.',
+      )
+    throw e
+  }
+}
+async function applyEdit(d, a) {
+  guard(d, a)
+  if (d.dirty) {
+    const compared = !Undo.current_save && compareEdits(d, d.disk)
+    // Only name edits. The state can also be unsaved without any difference.
+    if (!compared || !compared.contained)
+      throw Object.assign(Error('Nothing was written. ' + conflictDetail), {
+        code: 'conflict',
+        details: compared
+          ? { editorChanges: reportDiff(compared.missing) }
+          : {},
+      })
+  }
+  const operations = a.operations.map((o) =>
+    o.op === 'add' ? { uuid: id(), ...o } : o,
+  )
+  const plan = await fileOp('edit', d.source, operations, d.digest)
+  const result = await sync(
+    d,
+    { revision: d.revision },
+    d.source,
+    false,
+    null,
+    {
+      edit: { plan, operations },
+    },
+  )
+  return {
+    ...result,
+    added: operations.flatMap((o, operation) =>
+      o.op === 'add' ? [{ operation, uuid: o.uuid }] : [],
+    ),
+  }
+}
+// The change is already loaded, so a failed check is reported beside it.
+function addReview(d, a, result) {
+  if (!['applied', 'unchanged'].includes(result.status)) return result
+  const issue = (e) => ({ code: e.code || 'editor_error', message: e.message })
+  if (a.diagnostics)
+    try {
+      result.diagnostics = diagnostics(audit(d), {})
+    } catch (e) {
+      result.diagnosticsIssue = issue(e)
+    }
+  if (a.render)
+    try {
+      audit(d)
+      const { images, ...info } = render(a.render)
+      result.render = info
+      result.images = images
+    } catch (e) {
+      result.renderIssue = issue(e)
+    }
+  return result
+}
+async function historyRequest(d, a) {
+  const action = a.action || 'list'
+  const entries = await io('history', d.source)
+  const short = (e) => e.digest.slice(0, 12)
+  if (action === 'list')
+    return {
+      loaded: d.digest.slice(0, 12),
+      total: entries.length,
+      revisions: entries.slice(0, a.limit || 50).map((e) => ({
+        id: short(e),
+        category: e.category,
+        time: e.time,
+        counts: e.counts,
+        client: e.client,
+        preview: !!e.preview,
+      })),
+    }
+  const find = (value) => {
+    const found = entries.filter((e) => e.digest.startsWith(value))
+    if (!found.length) fail('unknown_revision', `Unknown revision: ${value}`)
+    if (new Set(found.map((e) => e.digest)).size > 1)
+      fail('ambiguous_target', `Revision ${value} matches several entries`)
+    return found[0]
+  }
+  if (!a.from) fail('invalid_arguments', `Supply from for ${action}`)
+  const from = find(a.from)
+  if (action === 'compare') {
+    if (a.destination)
+      fail('invalid_arguments', 'destination applies only to restore')
+    const to = a.to && find(a.to)
+    const load = async (e) =>
+      outline(JSON.parse(await io('recover', d.source, e.digest)))
+    const before = await load(from)
+    const after = to ? await load(to) : d.disk
+    const shown = to || entries.find((e) => e.digest === d.digest)
+    const pictures = a.pixels ? [from, shown].filter((e) => e?.preview) : []
+    return {
+      from: short(from),
+      to: to ? short(to) : d.digest.slice(0, 12),
+      changes: reportDiff(historyDiff(before, after)),
+      ...(a.pixels ? { previews: pictures.map(short) } : {}),
+      images: pictures.map((e) => e.preview),
+    }
+  }
+  if (!a.destination) fail('invalid_arguments', 'Supply destination')
+  if (a.to) fail('invalid_arguments', 'to applies only to compare')
+  const data = await io('recover', d.source, from.digest)
+  guard(d, {})
+  const file = await publish(a.destination, Buffer.from(data), '.bbmodel')
+  try {
+    return {
+      ...(await sync(null, {}, file.path)),
+      restored: short(from),
+    }
+  } catch (e) {
+    throw Object.assign(
+      Error(
+        `Restored ${file.path} but could not open it. ${e.message} Open it with bb_open instead of restoring again.`,
+      ),
+      {
+        code: 'created_not_opened',
+        details: { path: file.path, cause: e.code || 'editor_error' },
+      },
+    )
+  }
+}
+// Takes over a saved tab that Blockbench opened itself.
+async function adoptTab(tab, a, source) {
+  const before = Project
+  if (!cleanTab(tab))
+    fail(
+      'unmanaged_tab',
+      'This model is already open in Blockbench with unsaved changes or an edit in progress. Save or close that tab first.',
+    )
+  if (!tab.select()) fail('busy', 'Blockbench could not focus the project tab')
+  try {
+    return await sync(null, a, source, false, null, { adopt: tab })
+  } catch (e) {
+    if (before !== tab && Project === tab && ModelProject.all.includes(before))
+      before.select()
+    throw e
   }
 }
 function sweep() {
@@ -584,16 +871,12 @@ async function dispatch(name, a) {
       fail('invalid_arguments', 'Specify path or project')
     const p = a.path ? await io('checked', a.path) : d.source
     d = [...docs.values()].find((x) => keyOf(x.source) === keyOf(p))
-    if (
+    const open =
       !d &&
-      ModelProject.all.some(
+      ModelProject.all.find(
         (x) => x.save_path && keyOf(x.save_path) === keyOf(p),
       )
-    )
-      fail(
-        'unmanaged_tab',
-        'Close the existing tab before opening through Blocksmith',
-      )
+    if (open) return adoptTab(open, a, p)
     if (d && !d.tab.select())
       fail('busy', 'Blockbench could not focus the project tab')
     return sync(d, a, p)
@@ -602,13 +885,18 @@ async function dispatch(name, a) {
   if (name === 'bb_refresh') {
     if (a.watch === false) d.watch = false
     try {
-      return await sync(d, a)
+      return addReview(d, a, await sync(d, a))
     } catch (e) {
       d.issue = e.message
       throw e
     }
   }
+  if (name === 'bb_edit') return addReview(d, a, await applyEdit(d, a))
   guard(d, a)
+  if (name === 'bb_history') {
+    const result = await historyRequest(d, a)
+    return { project: d.handle, revision: d.revision, ...result }
+  }
   const revision = d.revision
   let result
   if (name === 'bb_instructions') result = instructionRequest(d, a)
@@ -630,6 +918,7 @@ async function dispatch(name, a) {
       ],
     }
   }
+  if (!result) fail('unknown_tool', `Unsupported tool: ${name}`)
   guard(d, { revision })
   checkpoint()
   if (result?.images && a.destination) {

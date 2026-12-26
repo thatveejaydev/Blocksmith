@@ -65,6 +65,7 @@ function connect() {
           JSON.stringify({
             role: 'editor',
             version: 1,
+            tools: Object.keys(verbs),
             proof: sign('editor:' + m.nonce),
           }),
         )
@@ -97,7 +98,15 @@ function connect() {
           await delay(16)
           checkpoint()
           const result = await dispatch(m.name, m.args)
-          if (['bb_status', 'bb_open', 'bb_create', 'bb_refresh'].includes(m.name))
+          if (
+            [
+              'bb_status',
+              'bb_open',
+              'bb_create',
+              'bb_refresh',
+              'bb_edit',
+            ].includes(m.name)
+          )
             await addReferenceContext(result, m.client?.id)
           logCall(m, result)
           return result

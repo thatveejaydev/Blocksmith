@@ -9,7 +9,7 @@ Standalone local MCP server and desktop plugin for Blockbench. The artist or ass
 1. Keep the folder in a fixed location. Use Node.js 22 or newer. Run `npm ci` in this folder for a fresh install. The ZIP includes the built plugin. Run `npm run build` after changing plugin sources.
 2. Add a stdio MCP server named `blocksmith`. Use `node` and one argument, the absolute path to src/server/index.js. Adjust the path below if the folder moved. Start the client so the server creates its per-user pairing key.
 3. In desktop Blockbench, open Plugins, choose Load Plugin from File and select `dist/blocksmith.js`. Open **Blocksmith → Project → Working directory**. Choose a trusted local folder if no model is saved.
-4. Check `bb_status` for a connection. Open a .bbmodel through Blocksmith. Existing unrelated tabs are left alone. To use an already open unmanaged file, save your work and close that tab first.
+4. Check `bb_status` for a connection. Open a .bbmodel through Blocksmith. Existing unrelated tabs are left alone. Opening a saved file that already has a tab takes over that tab: Blocksmith reloads it from disk in the same position and its undo history is cleared. A tab with unsaved changes is refused with `unmanaged_tab`.
 
 ```json
 {
@@ -30,7 +30,7 @@ The default loopback port is 9394. To change it, set BLOCKSMITH_PORT in the clie
 - `src/server/` contains the MCP transport, tool schemas and file service.
 - `src/plugin/` contains the Blockbench integration, with panel assets in `ui/`.
 - `scripts/build.js` assembles the plugin. Run `npm run build` to regenerate `dist/blocksmith.js`.
-- `test/` contains the unit, live and stress tests. Run `npm test` for the unit suite.
+- `test/` contains the unit, live, workflow and stress tests. Run `npm test` for the unit suite. `npm run test:live`, `npm run test:workflow` and `npm run test:stress` need desktop Blockbench.
 
 ## Working directory
 
@@ -54,7 +54,7 @@ The panel remembers the last tab. **Instruct** holds the selection and queue. **
 - **Model** is client-reported only if the client provides a model string in its experimental blocksmith capability under model, or tool call metadata under blocksmith/model. These are optional Blocksmith conventions. Without this information, the panel says Not reported. Set a manual label in the session list or supply BLOCKSMITH_MODEL_LABEL in the stdio environment. Labels are marked and do not verify the underlying model.
 - **References** accepts up to eight PNG, JPEG, WebP, GIF or BMP images per board, up to 8 MiB each. Non-PNG images are saved as PNG copies using the first frame and scaled down if needed to fit the storage limits. Click a thumbnail to enlarge it. Choose **Edit** to rename it, select multiple purposes, enter comma-separated custom purposes and add optional notes. With no purposes selected, the image is a general reference. Replacing an image keeps its ID and guidance.
 - Images added without a managed tab are shared for the session only. Adding an image to a managed project creates a separate board that takes precedence. While connected, Blocksmith saves changes beside the model, for example in `references/model-Jeep/references.json` and PNG copies for `Jeep.bbmodel`. Reopening through Blocksmith restores the board. Keep the references folder with the model when moving it. If you rename the model, rename its board directory too.
-- **Automatic reference context** is included in bb_status, bb_open, bb_create and bb_refresh. Each connected MCP client receives the active board for the requested project, including shared references when they apply. The first response with references includes PNG previews up to 384 pixels on the longest side. Each attachment corresponds to the ID at the same position in `referenceBoard.previewIds`.
+- **Automatic reference context** is included in bb_status, bb_open, bb_create, bb_refresh and bb_edit. Each connected MCP client receives the active board for the requested project, including shared references when they apply. The first response with references includes PNG previews up to 384 pixels on the longest side. Each attachment corresponds to the ID at the same position in `referenceBoard.previewIds`.
 - `referenceBoard.items` lists IDs, labels, purposes and notes. Its `version` tracks both the images and their guidance. The board state is `initial`, `changed` or `unchanged` for that connection and open project. Edits appear on the next call. Only new or replaced images need previews. Removing the last reference returns an empty list unless a shared board takes over. A new MCP connection or reopened project gets previews again.
 - Use bb_inspect with section reference to list guidance on demand. Pass target as an ID or unique label plus pixels true for the stored PNG, including when a new conversation reuses an existing connection. Omit target for the first image. If a preview fails, its ID appears in `referenceBoard.unavailable` and Blocksmith retries it on the next call.
 - **History** records counts, client labels and isometric preview images where available. Compare two previews, export within the working directory, or open a recovered copy without overwriting the live project. Preview framing is automatic per version. Earlier history entries can lack thumbnails. Snapshot saves the live project including unsaved edits to the local recovery store. Manual snapshots remain until archived or removed. History metadata stays on disk. The activity list keeps the last 30 events in memory.
@@ -70,7 +70,7 @@ Locks are local to Blockbench and keyed by source path. They cannot prevent exte
 
 ## Select & Instruct
 
-Reload the built plugin and restart MCP clients to pick up the new tool. Open a managed project, select groups or elements in Blockbench, type a change and click **Add instruction** or press **Ctrl+Enter**. Each entry captures the selection at that moment. Use the pencil to edit or the three-dot menu for other actions. Completed and archived entries appear under **History**. Queue more changes, then click **Copy AI prompt** and paste it into your AI chat. Adding an instruction alone starts no AI work.
+Reload the built plugin and restart MCP clients to pick up the new tool. Open a managed project, select groups or elements in Blockbench, type a change and click **Add instruction** or press **Ctrl+Enter**. Each entry captures the selection at that moment. Use the pencil to edit or the three-dot menu for other actions. Completed and archived entries appear under **History**. Queue more changes, then run the `instructions` MCP prompt from your AI app, or click **Copy AI prompt** and paste it into your AI chat. The prompt takes an optional project handle and defaults to the focused project. Adding an instruction alone starts no AI work.
 
 The queue lives in Blockbench local storage, keyed by the project source path. It stays out of model exports. Moving the file starts a separate queue. Completed and failed entries stay out of pending requests until you reopen or edit them. If an element disappears, select its replacement and choose **Use current selection**.
 
@@ -83,13 +83,47 @@ When a claiming session disconnects, check **Interrupted** before marking work c
 | bb_status       | Connection, active working directory, managed tabs, handles, revisions, watch and dirty status. Inactive tabs show their last audited state.                                                                                                                                                 |
 | bb_create       | Supply a name without an extension, optional format (free or bedrock) and optional watch. Returns the opened project, source path, workspace and supporting folders.                                                                                                                         |
 | bb_open         | Supply path or project. A known path checks disk again. Optional watch defaults off on first open.                                                                                                                                                                                           |
-| bb_refresh      | Supply project and optionally revision or watch. Returns unchanged, applied or conflict.                                                                                                                                                                                                     |
+| bb_refresh      | Supply project and optionally revision or watch. Returns unchanged, applied or conflict, with the changes. Optional diagnostics and render run after loading.                                                                                                                                |
+| bb_edit         | Apply add, update, move, delete and project operations to the .bbmodel file and load the result.                                                                                                                                                                                             |
+| bb_history      | List or compare recorded revisions, or restore one to a new .bbmodel file and open it.                                                                                                                                                                                                       |
 | bb_instructions | On manual request, list pending entries on the active managed project. Use action `claim` with `ids` and the listed revision before editing. After verifying the result, send `complete` or `fail` with the returned `claim` token and the corresponding IDs. Include a reason for failures. |
-| bb_inspect      | Read summary, hierarchy, selection, transforms, uv, textures, animations or reference. Use pixels to request the attached PNG. Page with limit and cursor.                                                                                                                                   |
+| bb_inspect      | Read summary, hierarchy, selection, transforms, uv, textures, animations, reference, diagnostics or format. The format section describes .bbmodel fields and limits and works without Blockbench. Use pixels to request the attached PNG. Page with limit and cursor.                        |
 | bb_render       | Render the live tab. Supply views, camera, width, height, background, target UUID or unique name, animation and times as needed. Use layout separate for multiple inline PNGs. A destination accepts one image or sheet.                                                                     |
 | bb_export       | Compile the active managed project as a portable .bbmodel. Supply project and destination. dryRun checks the destination. overwrite is explicit and cannot target a managed source.                                                                                                          |
 
 Use bb_open with a handle to focus before operating on an inactive project. For read calls, omitting project uses the current managed tab. Revisions identify editor content. A stale revision fails and returns the current one in `details`. An unknown project handle returns the managed projects. Rendering shows the editor's accepted state, which can differ from disk during a conflict or when watching is disabled. To check the latest disk data, refresh first. A timeout or disconnect during a call that changes state returns outcome_unknown. Inspect the project or destination before retrying. Read-only calls (status, inspect, render without destination, export dryRun and listing instructions) return timeout or disconnected with retry true instead. If bb_create makes the files but cannot open them, it returns created_not_opened with the created path in details; open that path with bb_open rather than creating it again.
+
+### Changes, conflicts and combined checks
+
+An applied refresh or edit returns `changes` with the `added`, `removed` and `modified` items, their changed `fields`, and changed `project` fields. Lists stop at 50 items and `totals` then gives the full counts. Items are matched by UUID, or by a unique path if a script regenerated the UUIDs, which `newUuids` counts.
+
+bb_refresh and bb_edit accept `diagnostics` and `render`. Both run after the change has loaded, so a problem with them is reported as `diagnosticsIssue` or `renderIssue` and does not undo the change. They are skipped on a conflict. Render images follow any reference previews.
+
+When Blockbench has unsaved edits, a refresh compares them with the file:
+
+- If the file matches the tab, for example after saving in Blockbench, the file is accepted. The tab and its undo history stay.
+- If the file contains every edit, it loads normally.
+- Otherwise the status is `conflict`. `editorChanges` lists the edits the file lacks and `fileChanges` lists what the file changed. Nothing loads until the file contains those edits or the artist resolves the conflict in the panel.
+
+### Editing with bb_edit
+
+Operations run in order on the file's own JSON, so linked textures stay linked and the indentation is kept. All of them succeed or nothing is written.
+
+- `add` takes a `kind` (cube, mesh, group, texture or animation) and native fields in `data`. Generated UUIDs are returned in `added`.
+- `update` merges objects in `data` and replaces arrays, null and other values. `remove` deletes dotted field paths.
+- `move` changes the parent or position. Coordinates are not adjusted.
+- `delete` removes an element, an animation, or a group with its contents. Textures cannot be deleted because that would shift face indices.
+- `project` changes top-level fields such as `resolution`.
+
+Validation, staging and geometry locks are checked before the file is written. An edit is refused with `file_changed` if the file differs from the loaded revision, with `conflict` if Blockbench has unsaved edits, and with `manifest_present` if the model uses a manifest. `edit_not_loaded` means the file was written but could not be loaded afterwards; use bb_refresh instead of repeating the edit.
+
+### History
+
+bb_history `list` returns revision IDs, categories, times and counts. `compare` reports the changes between two revisions, or from one revision to the loaded file. Blockbench snapshots spell out default values that files often omit, so fields present on one side only are listed separately as `unspecified` and `projectUnspecified`. `restore` writes the revision to a new file with its textures embedded and opens it as a separate project. The current model is not changed.
+
+### Prompt and resource
+
+The server offers the `instructions` prompt and the `blocksmith://format/bbmodel` resource, which holds the same text as the bb_inspect format section.
 
 ## Sync and recovery
 

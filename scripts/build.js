@@ -1,6 +1,7 @@
 import fs from 'node:fs'
 const code = [
   'file-client',
+  'diff',
   'editor',
   'render',
   'instructions',

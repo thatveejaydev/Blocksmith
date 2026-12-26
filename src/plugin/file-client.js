@@ -82,6 +82,7 @@ const readOps = new Set([
   'history',
   'recover',
   'stamp',
+  'edit',
 ])
 function ioAt(folder, op, ...args) {
   checkpoint()

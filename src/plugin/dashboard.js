@@ -54,6 +54,8 @@ const verbs = {
   bb_render: 'Rendering',
   bb_export: 'Exporting',
   bb_status: 'Checking status',
+  bb_edit: 'Editing project',
+  bb_history: 'Reading history',
 }
 const outcomes = {
   bb_instructions: 'Accessed instructions',
@@ -64,6 +66,8 @@ const outcomes = {
   bb_render: 'Rendered PNG',
   bb_export: 'Exported project',
   bb_status: 'Checked status',
+  bb_edit: 'Project edited',
+  bb_history: 'Read history',
 }
 function updateSessions(list) {
   for (const client of referenceDeliveries.keys())
@@ -117,8 +121,9 @@ function logCall(m, r, e) {
   const status = r?.status
   let title = outcomes[m.name]
   if (status === 'unchanged') title = 'Checked project · unchanged'
-  if (status === 'applied') title = 'Project refreshed'
+  if (status === 'applied' && m.name !== 'bb_edit') title = 'Project refreshed'
   if (status === 'conflict') title = 'Edit conflict'
+  if (r?.restored) title = 'Restored revision'
   if (m.name === 'bb_export' && m.args.dryRun) title = 'Checked export'
   if (e) title = verbs[m.name] + ' · ' + (e.code || 'failed')
   if (
@@ -287,7 +292,8 @@ async function addReferenceContext(result, client) {
     sent.set(pic.uuid, asset.digest)
   }
   result.referenceBoard = board
-  result.images = images
+  // Reference previews come first so previewIds keeps matching their order.
+  result.images = [...images, ...(result.images || [])]
   if (context?.cancelled || !client || !online) return
   if (!deliveries) referenceDeliveries.set(client, (deliveries = new WeakMap()))
   deliveries.set(key, { version, sent })
